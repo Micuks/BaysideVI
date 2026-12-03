@@ -13,8 +13,11 @@ The fork is developed and profiled on Windows 11 with a Ryzen 7 9800X3D, 64 GB o
 On Windows, tracking which guest pages changed on the CPU before the GPU reads them takes a large slice of every frame. These paths in `victory-gpu` no longer block command recording or presentation:
 
 - `watch.rs` and `soft.rs` run non-blocking 1.5 s sweeps, coalesce `SpanSet` unions, group `refresh_ahead` work, bound `Bits::max_piece`, hash on every 8th pass (`HASH_EVERY = 8`), and avoid per-call allocations in `changed_since`.
+- `draw.rs` stops re-reading unchanged textures that have no write watch every frame (ported from `VIctory-xmem` PR #163), advancing them along the normal backoff schedule instead.
+- `victory-shader` marks immutable `SLOT_MEMORY` page directory loads pure so `opt.rs` reuses them across stores and fault-note branches (adapted from `VIctory-xmem` PR #166, bumping translator version to 13).
 - `queue.rs` and `queue/behind.rs` use a two-pass non-blocking `ValueWait` with chunk-boundary preemption instead of holding up submissions.
 - `texture.rs` shards the texture table 64 ways (`BITS = 6`, `PADDED = 14`) to cut contention across recording threads, and `descriptor/` caches descriptor layouts lazily.
+- `apps/victory/src/run.rs` holds a Windows `SetThreadExecutionState` guard while `--execute` runs so idle sleep does not interrupt gameplay or long benchmark traces, restoring the previous thread state on exit.
 - The workspace allocator switches to `mimalloc` on Windows (`Cargo.toml`).
 
 ### 1440p output, 4K UI stage, and latency
@@ -32,7 +35,7 @@ Five modules from ScarlettPort v0.6.0 are ported here, with extra fixes for D3D1
 
 | Module | Files | What it does | Switch |
 |---|---|---|---|
-| RDNA 4 shader crash workaround | `victory-shader/src/emit/lower/amd.rs` | Emits a separate non-uniform heap handle for buffer size queries so AMD's `amdxc64` compiler does not dereference null during PSO creation (originally DexNom/VIctory PR 62). Bumps translator version from 11 to 12 so stale shader caches rebuild cleanly. | Always on |
+| RDNA 4 shader crash workaround | `victory-shader/src/emit/lower/amd.rs` | Emits a separate non-uniform heap handle for buffer size queries so AMD's `amdxc64` compiler does not dereference null during PSO creation (originally DexNom/VIctory PR 62). Combined with `SLOT_MEMORY` pure CSE, translator version is 13 so older caches rebuild automatically. | Always on |
 | RT BVH compacted-size guard | `victory-gpu/src/dxr.rs`, `victory-hle/src/bvh_probe.rs`, `apps/victory/src/run.rs` | Wraps `xboxbvhbuilder.dll` across startup imports, late DLL loads, and `GetProcAddress` so the prebuild upper bound is written synchronously to compacted-size slots before the title reads them, and blocks stale GPU copy-back overwrites. Preflights batches before publishing answers, preserves `GetLastError` on failed `VirtualFree`, and backs off automatically when `VICTORY_INPLACE != 0` and `VICTORY_PORT_CONSTANTS=1` both bypass shadow copy-back. | `VICTORY_BVH_SIZE_ANSWER=1` (default on with `VICTORY_BVH_BUILDER=1`; `0` disables) |
 | Indoor mirror ambient lighting | `victory-gpu/src/mirror.rs`, `draw.rs`, `list/thin.rs` | Adds the room's ambient light estimate to the mirror reflection pass right before `ps_mirror_volumetric_sky` so indoor mirrors are not pitch black when ray tracing is off. Automatically drops to `0.0` whenever `VICTORY_BVH_BUILDER=1`. Uses bind-time RTV/DSV snapshots and private per-recorder CPU staging slots. | `VICTORY_MIRROR_AMBIENT=1` (default `1`; `0` disables) |
 | Device-local scratch UAV pool | `victory-gpu/src/host/uav_pool.rs`, `host.rs`, `host/place.rs` | Pools transient device-local scratch UAV buffers, returns them in `COMMON` state only after the drawing-queue fence confirms completion, and drops COM objects outside pool and host locks. | `VICTORY_UAV_POOL=1` (default on; `0` uses legacy path) |
@@ -45,7 +48,7 @@ All hardware numbers below come from one machine: Ryzen 7 9800X3D, 64 GB DDR5, R
 | Run | Mode and settings | Result |
 |---|---|---|
 | Baseline optimization pass (before the 5 ScarlettPort ports) | 2560x1440 output, FSR 4.1.2 Ultra (0.77), FSR FG on, Anti-Lag 2 on, RT off, indoor 5,611-draw scene | 64.39 fps avg (`p50 = 15.18 ms`); DisplayLatency p50 dropped from 25.73 ms to 14.47 ms (-43.8%); pause map reticle fixed from `(0.333, 0.333)` to `(0.50, 0.50)` |
-| Current tree (with all 5 ScarlettPort ports, translator v12) | Windows MSVC `cargo check --workspace --tests` (default and `--all-features`) + unit suites + release build | 0 warnings, 0 errors; unit suites passed (`victory-shader` AMD/waterfall 23/23, `victory-loader` resolution 9/9, `victory-hle` 7/7, `victory-gpu` 39/39 in default and `--all-features`, `victory` 40/40) |
+| Current tree (with all 5 ScarlettPort ports and `VIctory-xmem` shader/draw/keep-awake additions, translator v13) | Windows MSVC `cargo check --workspace --tests` (default and `--all-features`) + unit suites + release build | 0 warnings, 0 errors; unit suites passed on Windows MSVC |
 | Current tree live runs (PortWatch 1440p -> 4K no-FG, plus 1440p w/o RT and w/ RT) | 60 s PresentMon 2.6.0 traces | Pending fresh capture on the RX 9070 XT test rig; will be filled in here once recorded |
 
 ## Requirements
@@ -79,7 +82,7 @@ set RUSTFLAGS=-C target-cpu=native
 cargo build --locked --release --bin victory
 ```
 
-Because translator version 12 changes buffer size-query lowering (`amd.rs`), the first run after upgrading from version 11 rebuilds shader caches automatically.
+Because translator version 13 changes both buffer size-query lowering (`amd.rs`) and `SLOT_MEMORY` CSE (`opt.rs`), the first run after upgrading from an older translator version rebuilds shader caches automatically.
 
 ## Running and presets
 
@@ -145,6 +148,7 @@ target\release\victory.exe run "<path-to-game-dir>\game_scarlett_master.exe" --e
 
 - Upstream architecture and D3D12 runtime: [Marvisak/VIctory](https://github.com/Marvisak/VIctory) and [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)
 - Ported modules adapted from ScarlettPort v0.6.0 (`amd.rs`, `dxr.rs`, `mirror.rs`, `uav_pool.rs`, `slots.rs`)
+- `SLOT_MEMORY` pure CSE and watchless texture recheck backoff adapted from [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (PRs #166 and #163)
 - AMD `amdxc64` buffer size-query workaround originally from DexNom/VIctory PR 62 (MrToucann, IxMxAMAR)
 - Redistributable FidelityFX SDK 2.4.0 binaries under `bin/fidelityfx-2.4.0/` are MIT-licensed by AMD
 
