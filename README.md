@@ -43,13 +43,21 @@ Five modules from ScarlettPort v0.6.0 are ported here, with extra fixes for D3D1
 
 ## Measured numbers
 
-All hardware numbers below come from one machine: Ryzen 7 9800X3D, 64 GB DDR5, Radeon RX 9070 XT (16 GB), Windows 11, NVMe SSD, Zen 5 native release build (`RUSTFLAGS="-C target-cpu=native"`).
+All hardware numbers below come from one machine: Ryzen 7 9800X3D, 64 GB DDR5, Radeon RX 9070 XT (16 GB), Windows 11, NVMe SSD, Zen 5 native release build (`RUSTFLAGS="-C target-cpu=native"`, translator v13), same indoor safehouse save (~6,000 draws/frame), captured with PresentMon 2.6.0 after warming the 4,987 drawn pipelines (`victory warm --used`: 4,987 built in 338 s, 0 missing pipelines, 0 compiler crashes).
 
-| Run | Mode and settings | Result |
-|---|---|---|
-| Baseline optimization pass (before the 5 ScarlettPort ports) | 2560x1440 output, FSR 4.1.2 Ultra (0.77), FSR FG on, Anti-Lag 2 on, RT off, indoor 5,611-draw scene | 64.39 fps avg (`p50 = 15.18 ms`); DisplayLatency p50 dropped from 25.73 ms to 14.47 ms (-43.8%); pause map reticle fixed from `(0.333, 0.333)` to `(0.50, 0.50)` |
-| Current tree (with all 5 ScarlettPort ports and `VIctory-xmem` shader/draw/keep-awake additions, translator v13) | Windows MSVC `cargo check --workspace --tests` (default and `--all-features`) + unit suites + release build | 0 warnings, 0 errors; unit suites passed on Windows MSVC |
-| Current tree live runs (PortWatch 1440p -> 4K no-FG, plus 1440p w/o RT and w/ RT) | 60 s PresentMon 2.6.0 traces | Pending fresh capture on the RX 9070 XT test rig; will be filled in here once recorded |
+| Mode | Render and output | FG | RT | Duration | Avg FPS | 1% Low | Present p50 / p99 | DisplayLatency p50 |
+|---|---|---|---|---|---|---|---|---|
+| PortWatch standard (`pw_nort`) | 2560x1440 -> 3840x2160 (FSR 4.1.2 Quality) | Off | Off (`constant:0.35`) | 60 s (1,868 frames) | 31.18 | 20.55 | 31.36 ms / 48.66 ms | 18.26 ms |
+| PortWatch RT (`pw_rt`) | 2560x1440 -> 3840x2160 (FSR 4.1.2 Quality) | Off | On (`performance`, `BVH_SIZE_ANSWER=1`) | 60 s (856 frames) | 14.32 | 7.66 | 87.18 ms / 130.53 ms | 44.97 ms |
+| Daily 1440p (`no_rt`) | 1971x1108 -> 2560x1440 (FSR 4.1.2 Ultra) | FSR 4.0.2 FG | Off (`constant:0.35`) | 30 s (1,804 frames) | 60.30 | 15.63 | 12.15 ms / 63.97 ms (DisplayChange p50 16.21 ms) | 16.05 ms |
+| Daily 1440p RT (`rt`) | 1971x1108 -> 2560x1440 (FSR 4.1.2 Ultra) | FSR 4.0.2 FG | On (`performance`, `BVH_SIZE_ANSWER=1`) | 30 s (1,263 frames) | 42.21 | 16.05 | 2.25 ms / 62.32 ms (DisplayChange p50 23.33 ms) | 19.25 ms |
+
+Additional checks on the same build:
+- Windows MSVC `cargo check --workspace --tests` (default and `--all-features`) passes with 0 warnings and 0 errors.
+- Unit suites pass on Windows MSVC (`victory-shader` AMD/waterfall/CSE 36/36, `victory-loader` resolution 9/9, `victory-hle` 7/7, `victory-gpu` 40/40 in default and `--all-features`, `victory` 41/41 including `KeepAwake`).
+- Device-local scratch UAV pool hit rate reached 99.8% (`1976` hits / `4` misses) during the 60 s `pw_nort` run.
+- Pause map reticle stays centered at `(0.50, 0.50)` at 1440p output.
+- With RT on (`VICTORY_BVH_BUILDER=1`), indoor bounce lighting, glass terrarium transparency, and the in-game phone screen all render cleanly with 0 dropped draws (`dropped 0 without a host`). With RT off, `VICTORY_AMBIENT=constant:0.35` avoids an indoor auto-exposure collapse seen with the dynamic `0.8` estimate in the safehouse living room, though the phone screen stays washed out by the sky reflection fallback when rays are disabled.
 
 ## Requirements
 
@@ -62,8 +70,8 @@ All hardware numbers below come from one machine: Ryzen 7 9800X3D, 64 GB DDR5, R
 ## Build from source
 
 ```cmd
-git clone https://github.com/<your-user>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/Micuks/BaysideVI.git
+cd BaysideVI
 copy victory.example.toml victory.toml
 ```
 
@@ -96,7 +104,7 @@ set VICTORY_FSR_4K=quality
 set VICTORY_FSR_VERSION=4
 set VICTORY_FSR_FRAMEGEN=0
 set VICTORY_ANTILAG2=1
-set VICTORY_AMBIENT=0.8
+set VICTORY_AMBIENT=constant:0.35
 set VICTORY_MIRROR_AMBIENT=1
 target\release\victory.exe run "<path-to-game-dir>\game_scarlett_master.exe" --execute --console series-x
 ```
@@ -110,7 +118,7 @@ set VICTORY_FSR_VERSION=4
 set VICTORY_FSR_SHARPEN=0
 set VICTORY_FSR_FRAMEGEN=1
 set VICTORY_ANTILAG2=1
-set VICTORY_AMBIENT=0.8
+set VICTORY_AMBIENT=constant:0.35
 set VICTORY_MIRROR_AMBIENT=1
 set VICTORY_INPLACE=2
 set VICTORY_INPLACE_MB=1536
