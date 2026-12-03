@@ -39,6 +39,37 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// Holds the system and display awake on the thread waiting for the title.
+#[cfg(windows)]
+struct KeepAwake(u32, std::marker::PhantomData<*mut ()>); // The request is thread-local.
+
+#[cfg(windows)]
+impl KeepAwake {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        // SAFETY: these flags are valid for the calling thread.
+        let previous = unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        };
+        if previous == 0 {
+            tracing::warn!("Windows rejected the request to keep the system and display awake");
+            return None;
+        }
+        Some(Self(previous, std::marker::PhantomData))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+        // SAFETY: the guard is dropped on the thread that set the request.
+        unsafe { SetThreadExecutionState(self.0 | ES_CONTINUOUS) };
+    }
+}
+
 /// Patches `prepared` for the PC FSR upscaler with `preset` and loads
 /// AMD's DLL (and frame generation's, if asked for); the image cache folder
 /// of the patched image. `from_menu`: the profile is the menu's choice, so
@@ -437,6 +468,7 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    let _keep_awake = KeepAwake::new();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -762,6 +794,26 @@ mod absent_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn keep_awake_restores_previous_execution_state() {
+        use windows_sys::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+
+        // SAFETY: these are valid execution-state flags for this test thread.
+        let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        assert_ne!(previous, 0);
+        let guard = super::KeepAwake::new().expect("keep-awake request should succeed");
+        drop(guard);
+
+        // SAFETY: restore the test thread's original state and inspect the replaced flags.
+        let restored = unsafe { SetThreadExecutionState(previous | ES_CONTINUOUS) };
+        assert_eq!(
+            restored & (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED),
+            ES_SYSTEM_REQUIRED
+        );
+    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {

@@ -3955,6 +3955,9 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        // The host uploads the directory before its command lists run. The
+        // shader writes to the page copies and the separate fault buffer.
+        self.s.m.mark_pure_load(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);

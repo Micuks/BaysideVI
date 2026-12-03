@@ -215,9 +215,8 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
-/// Whether a texture found changed since its upload by a look is looked at
-/// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
-/// before).
+/// Whether a write-watched texture found changed since its upload is looked
+/// at again in the next frame (`VICTORY_RECHECK_SOON=0`: after four).
 fn recheck_soon() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
@@ -954,6 +953,11 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+
+fn changed_texture_recheck_delay(watch: Option<u64>) -> u64 {
+    let watch = watch.filter(|&since| since != 0);
+    if watch.is_some() { 1 } else { RECHECK_FRAMES[0] }
+}
 
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
@@ -3631,11 +3635,10 @@ impl State {
             // first look for the rest of the run. The look reads 48 KiB;
             // only a changed texture is uploaded again.
             // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
-            // One found changed by such a look is looked at in the next frame
-            // again: the textures left that change unnoticed are ones the
-            // title paints all the time through another view of their pages
-            // (all their blocks are shown at other addresses too), and each
-            // was shown four frames late, over and over.
+            // If its memory is write-watched, a texture found changed can be
+            // looked at again in the next frame. The title paints some of
+            // these textures through aliases of their pages, and a four-frame
+            // wait showed those changes late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             // (A slot handed back was looked at by the pass that handed it:
             // found changed, if it was one to look at again.)
@@ -3679,7 +3682,15 @@ impl State {
                     }
                 }
                 if recheck_soon() {
-                    again_in = 1;
+                    // Without a watch, each look reads the fingerprint, even
+                    // for memory on the card. Keep the normal backoff there.
+                    let (start, end) = (at as usize, (at + len) as usize);
+                    let watch = if crate::watch::gpu_only(start, end) {
+                        None
+                    } else {
+                        crate::watch::changed_since(start, end, 0, false).map(|(since, _)| since)
+                    };
+                    again_in = changed_texture_recheck_delay(watch);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
@@ -7608,7 +7619,14 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{RECHECK_FRAMES, changed_texture_recheck_delay, staging_budget_per_frame};
+
+    #[test]
+    fn changed_textures_need_a_valid_watch_for_a_next_frame_recheck() {
+        assert_eq!(changed_texture_recheck_delay(None), RECHECK_FRAMES[0]);
+        assert_eq!(changed_texture_recheck_delay(Some(0)), RECHECK_FRAMES[0]);
+        assert_eq!(changed_texture_recheck_delay(Some(42)), 1);
+    }
 
     #[test]
     fn render_target_snapshots_keep_null_slots_and_ignore_cpu_handle_reuse() {

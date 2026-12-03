@@ -1180,6 +1180,9 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
+            Op::Call(f, _) if effects[*f as usize] == Effect::Reads && self.pure_loads.contains(&i) => {
+                Effect::Pure
+            }
             Op::Call(f, _) => effects[*f as usize],
         }
     }
@@ -1971,6 +1974,46 @@ mod tests {
     }
 
     #[test]
+    fn immutable_loads_are_reused_across_stores_and_fault_branches() {
+        let Diamond {
+            k: Kit { mut m, b, reads, writes, .. },
+            x,
+            y,
+            other: fault,
+            join,
+            ..
+        } = diamond();
+        let directory = m.call(b, reads, vec![x, y]);
+        let mutable = m.call(b, reads, vec![y, x]);
+        m.call(b, writes, vec![directory, mutable]);
+        let directory_after_store = m.call(b, reads, vec![x, y]);
+        let mutable_after_store = m.call(b, reads, vec![y, x]);
+        m.call(fault, writes, vec![directory, x]);
+        let directory_after_fault = m.call(join, reads, vec![x, y]);
+        let mutable_after_fault = m.call(join, reads, vec![y, x]);
+        let other_page = m.call(join, reads, vec![x, x]);
+        for load in [directory, directory_after_store, directory_after_fault, other_page] {
+            m.mark_pure_load(load);
+        }
+        m.call(join, writes, vec![directory_after_store, mutable_after_store]);
+        m.call(join, writes, vec![directory_after_fault, mutable_after_fault]);
+        m.call(join, writes, vec![other_page, other_page]);
+
+        m.optimise(REUSE | LOADS);
+
+        assert_eq!(stores(&m, fault), [[directory, x]]);
+        assert_eq!(
+            stores(&m, join),
+            [
+                [directory, mutable_after_store],
+                [directory, mutable_after_fault],
+                [other_page, other_page],
+            ]
+        );
+        m.write();
+    }
+
+    #[test]
     fn a_size_query_is_not_reused() {
         let Diamond {
             k: Kit { mut m, b, writes, .. },
@@ -1987,7 +2030,7 @@ mod tests {
         m.call(b, writes, vec![top, top]);
         let again = m.call(then, dims, vec![x, y]);
         m.call(then, writes, vec![again, again]);
-        m.optimise(REUSE);
+        m.optimise(REUSE | LOADS);
         assert_eq!(stores(&m, then), [[again, again]]);
         assert_eq!(body(&m, then), 2);
         m.write();
