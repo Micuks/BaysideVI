@@ -2827,6 +2827,16 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    let answers = crate::dxr::copy_back();
+    if let Some(parts) = answers.as_ref().and_then(|a| a.keep_answers(at, &[(0, merged.len())])) {
+        return parts.into_iter().map(|(from, to)| {
+            put_changed_bytes(at + from, &title[from..to], &merged[from..to])
+        }).sum();
+    }
+    put_changed_bytes(at, title, merged)
+}
+
+fn put_changed_bytes(at: usize, title: &[u8], merged: &[u8]) -> usize {
     let _write_guard = crate::watch::our_write_guard(at, title.len());
     crate::watch::landing(at, title.len());
     if !exact_back() {
@@ -6087,8 +6097,10 @@ mod land_tests {
 }
 
 struct Entry {
+    id: u64,
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    owns_memory: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -6512,14 +6524,17 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 }
 
 /// A title buffer exists at `start` (`len` bytes).
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
+pub(crate) fn register(resource: usize, start: u64, len: u64, owns_memory: bool) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let mut map = buffers();
     changed(start, start + len);
     map.insert(
         (start, resource),
         Entry {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             end: start + len,
             shadow: None,
+            owns_memory,
         },
     );
 }
@@ -6527,10 +6542,31 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers();
-    if let Some(end) = map.get(&(start, resource)).map(|e| e.end) {
-        changed(start, end);
+    if let Some(entry) = map.get(&(start, resource)) {
+        changed(start, entry.end);
+        if entry.owns_memory {
+            crate::dxr::buffer_released(resource, start as usize, entry.end as usize);
+        }
     }
     map.remove(&(start, resource));
+}
+
+/// A live buffer that owns all of the postbuild result's private bytes.
+/// Resource teardown waits for this guard before freeing the backing memory.
+pub(crate) struct PostbuildBuffer {
+    pub(crate) resource: usize,
+    _live: std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>>,
+}
+
+pub(crate) fn postbuild_buffer(at: usize, len: usize) -> Option<PostbuildBuffer> {
+    let end = at.checked_add(len)? as u64;
+    let live = buffers_read();
+    let (&(_, resource), _) = live
+        .range(..=(at as u64, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(_, entry)| entry.owns_memory && end <= entry.end)?;
+    Some(PostbuildBuffer { resource, _live: live })
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -6550,6 +6586,53 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+    remove_in_place(at, len, None)
+}
+
+/// Caches detached for a native free. If the free fails, restore copies
+/// that are still live. Copies already dropped can be reopened on demand.
+#[derive(Default)]
+pub(crate) struct ReleasedInPlace {
+    windows: Vec<((u64, u64), std::sync::Weak<Shadow>)>,
+    buffers: Vec<((u64, usize), u64, std::sync::Weak<Shadow>)>,
+}
+
+impl ReleasedInPlace {
+    pub(crate) fn restore(self) {
+        if !self.windows.is_empty() {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            for (key, shadow) in self.windows {
+                if let std::collections::btree_map::Entry::Vacant(entry) = map.entry(key)
+                    && let Some(shadow) = shadow.upgrade()
+                {
+                    entry.insert(shadow);
+                    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        if !self.buffers.is_empty() {
+            let mut map = buffers();
+            for (key, id, shadow) in self.buffers {
+                if let Some(entry) = map.get_mut(&key)
+                    && entry.id == id
+                    && entry.shadow.is_none()
+                    && let Some(shadow) = shadow.upgrade()
+                {
+                    changed(key.0, entry.end);
+                    entry.shadow = Some(shadow);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn in_place_before_free(at: u64, len: u64) -> (u64, ReleasedInPlace) {
+    let mut released = ReleasedInPlace::default();
+    let n = remove_in_place(at, len, Some(&mut released));
+    (n, released)
+}
+
+fn remove_in_place(at: u64, len: u64, mut released: Option<&mut ReleasedInPlace>) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
@@ -6569,10 +6652,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
         let mut seen = std::collections::HashSet::new();
         for key in keys {
-            if let Some(shadow) = map.remove(&key)
-                && seen.insert(Arc::as_ptr(&shadow) as usize)
-            {
-                gone.push(shadow);
+            if let Some(shadow) = map.remove(&key) {
+                if let Some(released) = &mut released {
+                    released.windows.push((key, Arc::downgrade(&shadow)));
+                }
+                if seen.insert(Arc::as_ptr(&shadow) as usize) {
+                    gone.push(shadow);
+                }
             }
         }
     }
@@ -6580,9 +6666,15 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
         for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+            if entry.end > at
+                && entry.shadow.as_ref().is_some_and(|s| s.place.is_some())
+                && let Some(shadow) = entry.shadow.take()
+            {
                 changed(key.0, entry.end);
-                gone.extend(entry.shadow.take());
+                if let Some(released) = &mut released {
+                    released.buffers.push((*key, entry.id, Arc::downgrade(&shadow)));
+                }
+                gone.push(shadow);
             }
         }
     }
@@ -6592,8 +6684,19 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         // memory is about to be given up.
         let_go_held_everywhere();
     }
+    let idle_free = released.is_some() && n > 0 && crate::queue::queued() == 0 && {
+        let (started, finished) = crate::host::submissions();
+        started == finished
+    };
     for shadow in gone {
-        crate::host::retire(shadow);
+        // An idle address-backed heap can leave before VirtualFree. A
+        // cache restored after rejection must not continually requeue an
+        // otherwise unused heap for delayed retirement on each attempt.
+        if idle_free && crate::host::references(&shadow.buffer) == 1 {
+            drop(shadow);
+        } else {
+            crate::host::retire(shadow);
+        }
     }
     n
 }
@@ -6703,7 +6806,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((key, Entry { shadow: Some(shadow), end: entry_end })) => {
+            Some((key, Entry { shadow: Some(shadow), end: entry_end, .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     if held {
@@ -7830,7 +7933,7 @@ mod held_tests {
         crate::list::thin::translate_here(true);
         // Memory of our own, never freed: a buffer's, and memory outside buffers.
         let base = Box::leak(vec![0u8; 1 << 16].into_boxed_slice()).as_ptr() as u64;
-        register(0x7e1d_0001, base, 1 << 16);
+        register(0x7e1d_0001, base, 1 << 16, true);
         let copy = find(base + 256, 64).unwrap();
         assert!(lends(base + 256, 64, &copy));
         // Held: the table's reference, this one, and the thread's.

@@ -8,12 +8,14 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
-use crate::descriptor::View;
+use crate::descriptor::{DynamicRange, View};
 use crate::descriptor::host::Place;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -24,6 +26,7 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::resource::HostTexture;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
@@ -389,6 +392,8 @@ pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    /// Borrowed heaps remain live until the recording is done with them.
+    lent_heaps: Vec<crate::descriptor::LentHeap>,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -402,16 +407,16 @@ pub(crate) struct State {
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
+    /// whether a topology was set, the render target and depth views, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
-    targets_set: bool,
+    /// The views bound by the title, in slot order, for replay after a cut
+    /// or a pass of ours. CPU descriptor memory can be reused at once.
+    bound_targets: BoundTargets,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
-    host_targets: Option<(Few<TargetKey, 8>, Option<TargetKey>)>,
+    host_targets: Option<(Few<Option<TargetKey>, 8>, Option<TargetKey>)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -438,6 +443,14 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// The mirror part currently bound, its title frame on a thin recording,
+    /// and the colour from this recording's last mask.
+    mirror_part: Option<crate::mirror::Part>,
+    mirror_frame: Option<u64>,
+    mirror_mask: Option<crate::mirror::Mask>,
+    /// The view heap the title set. Some dispatches fill `heaps[0]` with a
+    /// lent heap when the title has set none.
+    bound_view_heap: Option<NonZeroUsize>,
     /// The same for a watched program (`crate::watchdraw`).
     #[cfg(feature = "diagnostics")]
     watch_tables: Vec<(u8, u32)>,
@@ -455,7 +468,7 @@ pub(crate) struct State {
     part: u32,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    dynamic: Vec<DynamicRange>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) â†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -489,7 +502,7 @@ pub(crate) struct State {
     /// The resources its fresh tables show (`crate::descriptor::host::Held`).
     held: crate::descriptor::host::Held,
     /// Its dynamic slots made so: made null before they are given back.
-    nulled: Vec<(usize, u32, u32)>,
+    nulled: Vec<DynamicRange>,
     /// Tables made afresh in it, found made already, made from a template
     /// (`crate::descriptor::host::Template`), and tables with constant
     /// buffers that kept the title's slots (renderer port 5).
@@ -1433,6 +1446,66 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+struct BoundRtv {
+    texture: Option<Arc<HostTexture>>,
+    desc: Option<D3D12_RENDER_TARGET_VIEW_DESC>,
+}
+
+impl BoundRtv {
+    fn capture(record: crate::descriptor::RtvRecord) -> Option<Self> {
+        let texture = crate::resource::host_copy(record.resource);
+        let desc = record.desc();
+        // A typed null RTV still occupies one output slot. A slot without
+        // either a host texture or a typed description cannot be recreated.
+        if texture.is_none() && !desc.is_some_and(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0) {
+            return None;
+        }
+        Some(Self { texture, desc })
+    }
+}
+
+#[derive(Default)]
+struct BoundTargets {
+    colours: Vec<Option<BoundRtv>>,
+    depth: Option<(Arc<HostTexture>, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
+    depth_known: bool,
+}
+
+impl BoundTargets {
+    fn mirror_rtv(&self) -> Option<(&Arc<HostTexture>, Option<&D3D12_RENDER_TARGET_VIEW_DESC>)> {
+        if !self.depth_known || self.colours.iter().any(Option::is_none) {
+            return None;
+        }
+        let first = self.colours.first()?.as_ref()?;
+        Some((first.texture.as_ref()?, first.desc.as_ref()))
+    }
+
+    fn bind(&self, host: &crate::host::Host, list: &HostList) {
+        let mut rtvs = Few::<D3D12_CPU_DESCRIPTOR_HANDLE, 8>::default();
+        let views = host.target_views();
+        // Keep typed null slots. An unknown slot had no host view at the
+        // original binding and also has none when replayed.
+        for view in self.colours.iter().flatten() {
+            let texture = view.texture.as_ref().map(|copy| &copy.texture);
+            rtvs.push(views.rtv(rtvs.len(), texture, view.desc.as_ref()));
+        }
+        let dsv = self
+            .depth
+            .as_ref()
+            .map(|(copy, desc)| views.dsv(&copy.texture, desc.as_ref()));
+        // SAFETY: an open list and the descriptors we just created, in the
+        // same order as the original binding.
+        unsafe {
+            list.list.quiet().OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(std::ptr::from_ref),
+            )
+        }
+    }
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -1692,7 +1765,7 @@ impl State {
             entries.clear();
             self.entries_ready = entries;
         }
-        self.pipeline = pipeline as usize;
+        self.set_pipeline(pipeline);
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1722,6 +1795,12 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        self.mirror_part = crate::mirror::pipeline_part(pipeline);
+        self.mirror_frame = None;
+    }
+
+    pub(crate) fn set_mirror_frame(&mut self, frame: u64) {
+        self.mirror_frame = Some(frame);
     }
 
     /// A host compute library bound its own pipeline, root signature and heaps.
@@ -1743,6 +1822,7 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
+        self.bound_view_heap = NonZeroUsize::new(self.heaps[0]);
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -1803,77 +1883,55 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
-        self.targets_set = true;
         self.targets.clear();
-        let mut views = Few::<Option<(Option<&'static ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>, 8>::default();
-        let mut keys = Few::<TargetKey, 8>::default();
-        for &h in handles {
-            let Some(record) = crate::descriptor::rtv_record(h) else {
+        self.bound_targets.colours.clear();
+        let mut keys = Few::<Option<TargetKey>, 8>::default();
+        for &h in handles.iter().take(crate::host::RTV_SLOTS) {
+            let record = crate::descriptor::rtv_record(h);
+            if record.is_none() {
                 once!(
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
                 );
-                continue;
-            };
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
-                // A typed null view (or a target without a host copy) still
-                // takes its slot: left out, the next live target would move
-                // into it and the pixel shader's outputs reach the wrong
-                // targets.
-                // shortcut: a view without a description or a format has no
-                // null view to stand for it and is left out, as before.
-                let null = record
-                    .desc()
-                    .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    views.push(Some((None, Some(desc))));
-                    keys.push((0, record.key()));
+            }
+            let view = record.and_then(BoundRtv::capture);
+            keys.push(view.as_ref().zip(record).map(|(view, record)| {
+                let texture = view
+                    .texture
+                    .as_ref()
+                    .map_or(0, |copy| copy.texture.as_raw() as usize);
+                if texture != 0 {
+                    self.targets.push(record.resource as usize);
+                    #[cfg(feature = "diagnostics")]
+                    crate::capture::note_target(record.resource);
                 }
-                continue;
-            };
-            self.targets.push(record.resource as usize);
-            #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
-            views.push(Some((Some(texture), record.desc())));
-            keys.push((texture.as_raw() as usize, record.key()));
+                (texture, record.key())
+            }));
+            self.bound_targets.colours.push(view);
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+        let mut depth_key = None;
+        self.bound_targets.depth = crate::descriptor::dsv_record(depth).and_then(|record| {
+            let texture = crate::resource::host_copy(record.resource)?;
+            let desc = record.depth_desc();
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(&texture.texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some((texture, record))
+            depth_key = Some((texture.texture.as_raw() as usize, record.key()));
+            Some((texture, desc))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        self.bound_targets.depth_known = depth == 0 || depth_key.is_some();
+        let now = (keys, depth_key);
         if bind_cache() && self.host_targets.as_ref() == Some(&now) {
             return;
         }
         self.host_targets = Some(now);
-        let mut rtvs = Few::<D3D12_CPU_DESCRIPTOR_HANDLE, 8>::default();
-        for entry in views.iter() {
-            if let Some((texture, desc)) = entry {
-                rtvs.push(host.rtv(*texture, desc.as_ref()));
-            }
-        }
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.quiet().OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        self.bound_targets.bind(host, list);
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -1961,9 +2019,6 @@ impl State {
     /// ([`memo_on`]). The dynamic descriptor slots and the tables made in
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list is reset.
-    /// shortcut: the render target views are made again from the handles'
-    /// descriptors as they are now, not as they were when the title set
-    /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.part = self.part.wrapping_add(1);
         self.host_pipeline = 0;
@@ -1978,24 +2033,19 @@ impl State {
         self.entries_ready.clear();
         self.root_views.clear();
         self.host_topology = None;
-        self.host_viewports_set = false;
-        self.host_scissors_set = false;
         self.host_blend_set = false;
         self.host_stencil_set = false;
         self.host_depth_bounds_set = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
-        self.host_targets = None;
-        if self.targets_set {
-            let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+        if self.host_targets.is_some() && let Some(host) = crate::host::host() {
+            self.bound_targets.bind(host, list);
         }
-        if !self.viewports.is_empty() {
-            self.host_viewports_set = true;
+        if self.host_viewports_set {
             crate::draw::viewports(list, &self.viewports);
         }
-        if !self.scissors.is_empty() {
+        if std::mem::take(&mut self.host_scissors_set) {
             let rects = std::mem::take(&mut self.scissors);
             self.set_scissors(list, &rects);
         }
@@ -2326,7 +2376,67 @@ impl State {
         (watched || crate::watchdraw::stale_level() > 0).then_some(watched)
     }
 
-    /// As [`State::prepare_with`], resolving the bound pipeline first.
+    /// Records the mirror mask's colour source or lights the view before the sky.
+    fn prepare_mirror(&mut self, list: &HostList, p: &HostPipeline, part: crate::mirror::Part) {
+        use crate::mirror::Part;
+        let enabled = crate::mirror::level() != 0.0;
+        let frame = self.mirror_frame.unwrap_or_else(crate::frame::current);
+        match part {
+            Part::Mask => {
+                let colour = if enabled { self.mirror_colour(p) } else { None };
+                crate::mirror::note_colour(&mut self.mirror_mask, colour, frame);
+            }
+            Part::Sky if enabled => {
+                let found = crate::mirror::colour(frame, self.mirror_mask.as_ref());
+                let lit = found
+                    .as_ref()
+                    .is_some_and(|(colour, _)| self.light_mirror(list, colour).is_some());
+                crate::mirror::counted(frame, found.map(|(_, noted)| noted), lit);
+                if lit {
+                    self.replay(list);
+                }
+            }
+            Part::Sky => {}
+        }
+    }
+
+    fn mirror_colour(&self, pipeline: &HostPipeline) -> Option<crate::mirror::Colour> {
+        for stage in pipeline.stages.iter().filter(|s| s.shader.mirror == Some(crate::mirror::Part::Mask)) {
+            let used = &stage.translated().used;
+            for u in used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else { continue };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else { continue };
+                let View::Shader(resource, desc) =
+                    crate::descriptor::host::placed_texture(&view).unwrap_or(view)
+                else {
+                    continue;
+                };
+                let Some(texture) = crate::resource::host_copy(resource as This) else {
+                    continue;
+                };
+                // SAFETY: the host copy keeps the texture alive.
+                let resource = unsafe { texture.texture.GetDesc() };
+                if resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && matches!(resource.Format.0, 27..=29)
+                    && let Some(colour) = crate::mirror::Colour::new(texture, &resource, desc.as_ref())
+                {
+                    return Some(colour);
+                }
+            }
+        }
+        None
+    }
+
+    fn light_mirror(&self, list: &HostList, colour: &crate::mirror::Colour) -> Option<()> {
+        let heap = self.bound_view_heap?.get();
+        let (target, desc) = self.bound_targets.mirror_rtv()?;
+        let ([viewport], [scissor]) = (self.viewports.as_slice(), self.scissors.as_slice()) else {
+            return None;
+        };
+        crate::mirror::light(list, target, desc, colour, viewport, scissor, heap)
+    }
+
+    /// Brings the host list up to date for this draw or mesh dispatch.
     fn prepare_with(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
@@ -2335,6 +2445,9 @@ impl State {
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
+        }
+        if let Some(part) = self.mirror_part {
+            self.prepare_mirror(list, p, part);
         }
         if !self.bind(list, p, false) {
             return false;
@@ -2459,7 +2572,10 @@ impl State {
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
-            self.heaps[0] = heap;
+            self.heaps[0] = heap.address();
+            if !self.lent_heaps.iter().any(|kept| kept.address() == heap.address()) {
+                self.lent_heaps.push(heap);
+            }
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
@@ -2795,7 +2911,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push(DynamicRange::new(key.0, host, index, 1));
                 if let Some((a, s)) = &shadow {
                     let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
@@ -2858,7 +2974,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push(DynamicRange::new(key.0, host, index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -5654,10 +5770,10 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), part });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            let range = DynamicRange::new(std::ptr::from_ref(heap) as usize, host, first, n);
+            self.dynamic.push(range);
             if holds && crate::descriptor::host::null_released() {
-                self.nulled.push((std::ptr::from_ref(heap) as usize, first, n));
+                self.nulled.push(range);
             }
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
@@ -7041,7 +7157,7 @@ fn fresh_constant(
         host.make_null(index);
         return;
     };
-    let slot = (std::ptr::from_ref(heap) as usize, index);
+    let slot = (std::ptr::from_ref(heap) as usize, host.id(), index);
     list.defer_constants(to, address as *const u8, size as usize, slot);
     host.constant_at(index, &buffer, gpu, size, held);
 }
@@ -7493,6 +7609,38 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn render_target_snapshots_keep_null_slots_and_ignore_cpu_handle_reuse() {
+        use super::{BoundRtv, BoundTargets, D3D12_RTV_DIMENSION_TEXTURE2D};
+        let mut cpu_slot = [0u64; 16];
+        let handle = cpu_slot.as_mut_ptr() as u64;
+        let write = |format, mip| {
+            let desc = [format, D3D12_RTV_DIMENSION_TEXTURE2D.0 as u32, mip, 0, 0, 0];
+            crate::descriptor::create_rtv(std::ptr::null(), std::ptr::null(), &desc, handle);
+            BoundRtv::capture(crate::descriptor::rtv_record(handle).unwrap()).unwrap()
+        };
+        let first = write(28, 1);
+        let second = write(29, 2);
+        let snapshot = BoundTargets {
+            colours: vec![Some(first), Some(second)],
+            depth: None,
+            depth_known: true,
+        };
+
+        assert!(snapshot.mirror_rtv().is_none());
+        let descriptions: Vec<_> = snapshot
+            .colours
+            .iter()
+            .map(|entry| {
+                let desc = entry.as_ref().unwrap().desc.unwrap();
+                assert_eq!(desc.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+                // SAFETY: the view dimension is Texture2D.
+                (desc.Format.0, unsafe { desc.Anonymous.Texture2D }.MipSlice)
+            })
+            .collect();
+        assert_eq!(descriptions, [(28, 1), (29, 2)]);
+    }
 
     /// A table differing from another only in the slots the shader reads as
     /// constant buffers has another key and the same shape; one differing

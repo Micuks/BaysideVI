@@ -955,6 +955,15 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
+    if let Some(sharpen) = sharpen_override() {
+        if sharpen <= 0.0 {
+            dispatch.settings[0] = 0;
+            dispatch.settings[1] = 0.0f32.to_bits();
+        } else {
+            dispatch.settings[0] = 1;
+            dispatch.settings[1] = sharpen.clamp(0.0, 1.0).to_bits();
+        }
+    }
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
@@ -965,6 +974,8 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(provider = host.provider_name, render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                sharpen = (dispatch.settings[0] & 0xff) != 0,
+                sharpness = f32::from_bits(dispatch.settings[1]),
                 "FidelityFX recorded the title's temporal dispatch");
             victory_gpu::overlay::set_upscaler(format!(
                 "AMD FSR {} (PC FidelityFX) · {}×{} → {}×{}",
@@ -984,6 +995,18 @@ fn record_dispatch(
         );
     }
     code
+}
+
+fn sharpen_override() -> Option<f32> {
+    static OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_FSR_SHARPEN").ok()?;
+        let s = raw.trim().to_ascii_lowercase();
+        if s == "off" || s == "false" || s == "0" {
+            return Some(0.0);
+        }
+        s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+    })
 }
 
 /// What frame generation's prepare pass takes from an upscaling whose

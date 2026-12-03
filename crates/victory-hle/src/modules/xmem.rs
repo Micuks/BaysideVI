@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -3257,20 +3257,23 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
-/// The title's own `VirtualFree`. What the GPU side noted of the memory goes
-/// first: the address may be other memory's the moment it is free.
+/// The title's own `VirtualFree`, with mapping bookkeeping committed on success.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Not under a page-mapping copy still to be done ([`map_aliases_later`]).
     wait_aliases();
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        // The table of streamed pages forgets it first (`soft`; nothing to
-        // forget with the table off).
-        if !legacy::on() {
-            soft::freed(address as usize, size);
+        let at = address as usize;
+        if at != 0
+            && at.checked_add(size).is_some()
+            && (kind == MEM_DECOMMIT || (kind == MEM_RELEASE && size == 0))
+            && !legacy::on()
+        {
+            return soft::virtual_free(at, size, kind);
         }
-        victory_gpu::title_memory_freed(address as usize, size);
+        // SAFETY: forward the title's own VirtualFree arguments.
+        return unsafe { victory_gpu::title_virtual_free(at, size, kind) };
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }

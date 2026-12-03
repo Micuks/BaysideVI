@@ -9,9 +9,13 @@
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
+#[cfg(windows)]
+use std::sync::Arc;
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+mod slots;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -56,7 +60,7 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     #[cfg(windows)]
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<Option<Arc<host::HostHeap>>>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
@@ -81,6 +85,18 @@ impl Heap {
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     #[cfg(windows)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        self.host_entry().map(Arc::as_ref)
+    }
+
+    /// Keeps this host heap and its dynamic allocator alive for commands
+    /// whose recording may outlive the title heap.
+    #[cfg(windows)]
+    pub(crate) fn shared_host(&self) -> Option<Arc<host::HostHeap>> {
+        self.host_entry().cloned()
+    }
+
+    #[cfg(windows)]
+    fn host_entry(&self) -> Option<&Arc<host::HostHeap>> {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
@@ -98,7 +114,7 @@ impl Heap {
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
-                Some(h)
+                Some(Arc::new(h))
             })
             .as_ref()
     }
@@ -419,7 +435,7 @@ pub(crate) fn sync_heaps() {
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
+        // SAFETY: final Release waits for registry readers before taking ownership.
         let heap = unsafe { &*(at as *const Heap) };
         let (Some(Some(host)), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
@@ -861,19 +877,38 @@ fn changed_slots(
 /// The biggest there is. `VICTORY_LENT_HEAP=0`: none, such a dispatch is
 /// dropped, as before.
 #[cfg(windows)]
-pub(crate) fn lent_heap() -> Option<usize> {
+pub(crate) fn lent_heap() -> Option<LentHeap> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
         return None;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    heaps
+    let (at, _) = heaps
         .iter()
-        // SAFETY: registered heaps are live (removed when dropped).
+        // SAFETY: final Release waits for registry readers before taking ownership.
         .map(|&(_, _, h)| (h, unsafe { &*(h as *const Heap) }))
         .filter(|(_, heap)| !heap.samplers() && matches!(heap.host.get(), Some(Some(_))))
-        .max_by_key(|(_, heap)| heap.desc.count)
-        .map(|(h, _)| h)
+        .max_by_key(|(_, heap)| heap.desc.count)?;
+    // SAFETY: the registry read lock pins the heap through the acquisition.
+    unsafe { object::try_add_ref(at as This) }.then(|| LentHeap(at))
+}
+
+/// Owns a title heap reference for a recording that borrowed its view heap.
+#[cfg(windows)]
+pub(crate) struct LentHeap(usize);
+
+#[cfg(windows)]
+impl LentHeap {
+    pub(crate) fn address(&self) -> usize {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LentHeap {
+    fn drop(&mut self) {
+        release(self.0 as This);
+    }
 }
 
 /// `f` of the title heap at `heap`, if that heap still exists; it stays
@@ -881,64 +916,88 @@ pub(crate) fn lent_heap() -> Option<usize> {
 #[cfg(windows)]
 pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: registered heaps are live (removed when dropped).
+    // SAFETY: final Release waits for registry readers before taking ownership.
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
+}
+
+/// A dynamic range and the identity of the heap that allocated it.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct DynamicRange {
+    heap: usize,
+    id: u64,
+    first: u32,
+    count: u32,
+}
+
+#[cfg(windows)]
+impl DynamicRange {
+    pub(crate) fn new(heap: usize, host: &host::HostHeap, first: u32, count: u32) -> Self {
+        Self { heap, id: host.id(), first, count }
+    }
+
+    fn owner(&self) -> (usize, u64) {
+        (self.heap, self.id)
+    }
+
+    /// Clears and releases a range whose host heap was kept alive by the
+    /// recording, even if its title heap has since been dropped.
+    pub(crate) fn null_and_release(self, host: &host::HostHeap) {
+        host.null_range(self.id, self.first, self.count);
+        host.release_batch(self.id, [(self.first, self.count)]);
+    }
+}
+
+/// The initialized host heap at `at` while the shader-heap registry is held.
+#[cfg(windows)]
+fn registered_host(heaps: &[(u64, u64, usize)], at: usize) -> Option<&host::HostHeap> {
+    if !heaps.iter().any(|&(_, _, heap)| heap == at) {
+        return None;
+    }
+    // SAFETY: registered heaps are live while the registry is locked.
+    let heap = unsafe { &*(at as *const Heap) };
+    heap.host.get()?.as_deref()
 }
 
 /// Gives back dynamic slots of the host heap behind each title heap in
 /// `ranges`, acquiring [`SHADER_HEAPS`] once for the batch.
 #[cfg(windows)]
-pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+pub(crate) fn release_dynamic_batch(ranges: &[DynamicRange]) {
     if ranges.is_empty() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut last: (usize, Option<&host::HostHeap>) = (0, None);
-    for &(heap, first, n) in ranges {
-        let host = if heap == last.0 {
-            last.1
-        } else {
-            let found = heaps
-                .iter()
-                .any(|&(_, _, h)| h == heap)
-                // SAFETY: registered heaps are live (removed when dropped).
-                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
-                .flatten();
-            last = (heap, found);
-            found
-        };
-        if let Some(host) = host {
-            host.release(first, n);
+    for ranges in ranges.chunk_by(|a, b| a.owner() == b.owner()) {
+        let (heap, id) = ranges[0].owner();
+        if let Some(host) = registered_host(&heaps, heap) {
+            host.release_batch(id, ranges.iter().map(|range| (range.first, range.count)));
         }
     }
 }
 
 /// Makes dynamic slots of the host heap behind each title heap in `ranges`
 /// null views ([`host::Held`]), acquiring [`SHADER_HEAPS`] once and coalescing
-/// adjacent ranges on the same heap into single `CopyDescriptorsSimple` calls.
+/// adjacent ranges of the same instance into single `CopyDescriptorsSimple` calls.
 #[cfg(windows)]
-pub(crate) fn null_dynamic_batch(mut ranges: Vec<(usize, u32, u32)>) {
+pub(crate) fn null_dynamic_batch(mut ranges: Vec<DynamicRange>) {
     if ranges.is_empty() {
         return;
     }
     if ranges.len() > 1 {
-        ranges.sort_unstable_by_key(|&(h, first, _)| (h, first));
+        ranges.sort_unstable_by_key(|range| (range.owner(), range.first));
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut i = 0;
     while i < ranges.len() {
-        let (heap, first, mut n) = ranges[i];
+        let DynamicRange { heap, id, first, count: mut n } = ranges[i];
         i += 1;
-        while i < ranges.len() && ranges[i].0 == heap && ranges[i].1 <= first.saturating_add(n) {
-            let end = ranges[i].1.saturating_add(ranges[i].2);
+        while i < ranges.len() && ranges[i].owner() == (heap, id) && ranges[i].first <= first.saturating_add(n) {
+            let end = ranges[i].first.saturating_add(ranges[i].count);
             n = n.max(end.saturating_sub(first));
             i += 1;
         }
-        if heaps.iter().any(|&(_, _, h)| h == heap)
-            // SAFETY: registered heaps are live (removed when dropped).
-            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-        {
-            host.null_range(first, n);
+        if let Some(host) = registered_host(&heaps, heap) {
+            host.null_range(id, first, n);
         }
     }
 }
@@ -950,10 +1009,10 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     let heaps = SHADER_HEAPS.try_read().ok()?;
     let host = heaps
         .iter()
-        // SAFETY: registered heaps are live (removed when dropped).
+        // SAFETY: final Release waits for registry readers before taking ownership.
         .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
-        .filter_map(|heap| heap.host.get()?.as_ref())
+        .filter_map(|heap| heap.host.get()?.as_deref())
         .max_by_key(|host| host.count())?;
     Some(f(host))
 }
@@ -989,7 +1048,7 @@ fn view_heap_at() -> Option<usize> {
     let heaps = SHADER_HEAPS.try_read().ok()?;
     heaps
         .iter()
-        // SAFETY: registered heaps are live (removed when dropped).
+        // SAFETY: final Release waits for registry readers before taking ownership.
         .map(|&(_, _, at)| (at, unsafe { &*(at as *const Heap) }))
         .filter(|(_, heap)| !heap.samplers())
         .filter_map(|(at, heap)| Some((heap.host.get()?.as_ref()?.count(), at)))
@@ -1003,29 +1062,29 @@ pub(crate) fn with_view_heap_of<T>(f: impl FnOnce(&Heap, &host::HostHeap) -> T) 
     let heaps = SHADER_HEAPS.try_read().ok()?;
     let (title, host) = heaps
         .iter()
-        // SAFETY: registered heaps are live (removed when dropped).
+        // SAFETY: final Release waits for registry readers before taking ownership.
         .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
-        .filter_map(|heap| Some((heap, heap.host.get()?.as_ref()?)))
+        .filter_map(|heap| Some((heap, heap.host.get()?.as_deref()?)))
         .max_by_key(|(_, host)| host.count())?;
     Some(f(title, host))
 }
 
 /// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// `heap`, if its host instance is still `id`, the constant buffer view of
+/// `size` bytes of `buffer` at `gpu`.
 #[cfg(windows)]
 pub(crate) fn constant_slot(
     heap: usize,
+    id: u64,
     index: u32,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     gpu: u64,
     size: u32,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    if let Some(host) = registered_host(&heaps, heap)
+        && host.id() == id
     {
         host.constant_at(index, buffer, gpu, size, None);
     }
@@ -1034,9 +1093,6 @@ pub(crate) fn constant_slot(
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
         crate::port_descriptors::let_go(self.start);
     }
 }
@@ -2064,13 +2120,15 @@ fn publish_generation(i: u32, generation: u32) {
 
 /// Views a thread looked up, by record words, a slot for each hash of them
 /// (one replaces another of the same hash).
-const KEPT_VIEWS: usize = 4096;
+const KEPT_VIEWS: usize = 16384;
 /// Shapes of placed views a thread looked up, by number, likewise.
-const KEPT_SHAPES: usize = 1024;
+const KEPT_SHAPES: usize = 4096;
 
 thread_local! {
-    static KEPT: std::cell::RefCell<(Vec<Option<(u64, View)>>, Vec<Option<(usize, Shape)>>)> =
-        std::cell::RefCell::new((vec![None; KEPT_VIEWS], vec![None; KEPT_SHAPES]));
+    static KEPT_VIEW_SLOTS: std::cell::RefCell<Vec<Option<(u64, View)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static KEPT_SHAPE_SLOTS: std::cell::RefCell<Vec<Option<(usize, Shape)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -2083,41 +2141,49 @@ fn kept_slot<const SLOTS: usize>(key: u64) -> usize {
 /// has the record's generation. Checks the thread-local slot first so cache
 /// misses avoid two cross-cacheline atomic loads in `generation_of`.
 fn kept_view(key: u64, current: impl FnOnce() -> bool) -> Option<View> {
-    KEPT.try_with(|kept| {
-        let kept = kept.try_borrow().ok()?;
-        match &kept.0[kept_slot::<KEPT_VIEWS>(key)] {
-            Some((k, view)) if *k == key && current() => Some(view.clone()),
-            _ => None,
-        }
-    })
-    .ok()
-    .flatten()
+    KEPT_VIEW_SLOTS
+        .try_with(|kept| {
+            let kept = kept.try_borrow().ok()?;
+            match kept.get(kept_slot::<KEPT_VIEWS>(key))? {
+                Some((k, view)) if *k == key && current() => Some(view.clone()),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten()
 }
 
 fn keep_view(key: u64, view: &View) {
-    let _ = KEPT.try_with(|kept| {
+    let _ = KEPT_VIEW_SLOTS.try_with(|kept| {
         if let Ok(mut kept) = kept.try_borrow_mut() {
-            kept.0[kept_slot::<KEPT_VIEWS>(key)] = Some((key, view.clone()));
+            if kept.is_empty() {
+                kept.resize(KEPT_VIEWS, None);
+            }
+            kept[kept_slot::<KEPT_VIEWS>(key)] = Some((key, view.clone()));
         }
     });
 }
 
 fn kept_shape(n: usize) -> Option<Shape> {
-    KEPT.try_with(|kept| {
-        let kept = kept.try_borrow().ok()?;
-        match kept.1[kept_slot::<KEPT_SHAPES>(n as u64)] {
-            Some((k, shape)) if k == n => Some(shape),
-            _ => None,
-        }
-    })
-    .ok()
-    .flatten()
+    KEPT_SHAPE_SLOTS
+        .try_with(|kept| {
+            let kept = kept.try_borrow().ok()?;
+            match *kept.get(kept_slot::<KEPT_SHAPES>(n as u64))? {
+                Some((k, shape)) if k == n => Some(shape),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten()
 }
 
 fn keep_shape(n: usize, shape: Shape) {
-    let _ = KEPT.try_with(|kept| {
+    let _ = KEPT_SHAPE_SLOTS.try_with(|kept| {
         if let Ok(mut kept) = kept.try_borrow_mut() {
-            kept.1[kept_slot::<KEPT_SHAPES>(n as u64)] = Some((n, shape));
+            if kept.is_empty() {
+                kept.resize(KEPT_SHAPES, None);
+            }
+            kept[kept_slot::<KEPT_SHAPES>(n as u64)] = Some((n, shape));
         }
     });
 }
@@ -2375,10 +2441,11 @@ pub(crate) extern "system" fn create_heap(
         crate::port_descriptors::adopt(start, desc.count);
     }
     #[cfg(windows)]
-    if visible {
-        let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
+    if visible && !out.is_null() && object::is(iid, &HEAP_IIDS) {
+        // Publish only after giving up the box's unique access.
+        let this = Box::into_raw(heap).cast::<Object>().cast_const();
+        SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner()).push((start, start + size, this as usize));
+        return object::answer(DESCRIPTOR_HEAP, iid, Some(this), out);
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -2390,6 +2457,12 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
+    #[cfg(windows)]
+    return object::release_boxed_with::<Heap>(this, |heap| {
+        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        heaps.retain(|&(_, _, at)| at != heap as usize);
+    });
+    #[cfg(not(windows))]
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
@@ -2457,9 +2530,36 @@ mod tests {
     #[repr(C)]
     struct Extended(HeapDesc, Placement);
 
-    fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
+    pub(super) fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn final_release_waits_for_heap_registry_readers() {
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 8, flags: SHADER_VISIBLE, nodes: 0 };
+        let mut title = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut title), S_OK);
+        let at = title.expose_provenance();
+        assert_eq!(object::add_ref(title), 2);
+        assert_eq!(release(title), 1);
+        let (entered, starting) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            with_heap(at, |heap| {
+                threads.spawn(move || {
+                    entered.send(()).unwrap();
+                    let this = std::ptr::with_exposed_provenance(at);
+                    finished.send(release(this)).unwrap();
+                });
+                starting.recv().unwrap();
+                assert!(done.try_recv().is_err());
+                assert_eq!(heap.desc.count, 8);
+            }).unwrap();
+        });
+        assert_eq!(done.try_recv().unwrap(), 0);
+        assert!(with_heap(at, |_| ()).is_none());
     }
 
     #[cfg(windows)]

@@ -52,7 +52,7 @@
 //! off. What makes it sound:
 //! - nothing is mapped at an address whose old view is not gone: a map there
 //!   waits for that, or unmaps it itself ([`settle`]), and so does every other
-//!   way of mapping there ([`take`], [`freed`]);
+//!   way of mapping there ([`take`], [`virtual_free`]);
 //! - until then what still shows the old page is an address the title has
 //!   unmapped;
 //! - a page in the table that nothing maps yet faults, whoever touches it
@@ -70,6 +70,10 @@ use super::{PAGE, Physical, Slice};
 /// `VICTORY_SOFT_PAGES`: 0 off, 1 page-mapping copies, 2 also the title's
 /// maps into its page pool.
 pub(super) fn level() -> u8 {
+    #[cfg(test)]
+    if ENABLED_IN_TEST.get() {
+        return 1;
+    }
     const UNSET: u8 = u8::MAX;
     static LEVEL: AtomicU8 = AtomicU8::new(UNSET);
     match LEVEL.load(Ordering::Relaxed) {
@@ -93,6 +97,11 @@ pub(super) fn level() -> u8 {
         }
         level => level,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENABLED_IN_TEST: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A page the table shows: its physical page, whether a view of it is
@@ -831,6 +840,8 @@ static RESERVED: Mutex<BTreeMap<usize, (usize, bool)>> = Mutex::new(BTreeMap::ne
 
 /// `XMemVirtualAlloc` made the placeholder reservation `[at, at + len)`.
 pub(super) fn reserved(at: usize, len: usize) {
+    // A just-freed reservation can be reused before its cleanup finishes.
+    let _physical = super::physical();
     RESERVED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1209,7 +1220,7 @@ fn unmap_view(at: usize) -> bool {
 /// Before `[base, base + len)` is mapped, unmapped or freed some other way
 /// (the title's own maps, the copies done as before): the table no longer
 /// shows its pages, and pages a fault mapped are unmapped. With
-/// [`super::PHYSICAL`] (and the change of mapping, unless freed) held.
+/// [`super::PHYSICAL`] and the change of mapping held.
 pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
     settle(physical, base, len);
     if !shows(base, len) {
@@ -1255,29 +1266,65 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
     }
 }
 
-/// `[base, base + len)` is freed (`len` 0: the whole reservation at
-/// `base`): the table forgets it, unmapping what faults mapped.
-pub(super) fn freed(base: usize, len: usize) {
-    let len = if len == 0 {
-        match reservation(base) {
-            Some((at, bytes, _)) if at == base => {
-                RESERVED
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&base);
-                bytes
-            }
-            _ => return,
+/// Remove a native release from the tracked reservations, retaining either
+/// side of a split and its pool flag. With [`super::PHYSICAL`] held.
+fn trim_reservation(base: usize, bytes: usize) {
+    let end = base + bytes;
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cursor = reserved.range(..=base).next_back().map_or(base, |(&at, _)| at);
+    while let Some((&at, &(len, pool))) = reserved.range(cursor..end).next() {
+        cursor = at + 1;
+        let limit = at + len;
+        if limit <= base {
+            continue;
         }
+        reserved.remove(&at);
+        if at < base {
+            reserved.insert(at, (base - at, pool));
+        }
+        if limit > end {
+            reserved.insert(end, (limit - end, pool));
+        }
+    }
+}
+
+/// Free title memory, then commit the software mapping changes while the
+/// same locks exclude other title mapping calls.
+pub(super) fn virtual_free(base: usize, len: usize, kind: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let tracked = if len == 0 {
+        reservation(base).is_some()
     } else {
-        len
+        shows(base, len) || LEAVES.load(Ordering::Acquire) != 0
     };
-    if !shows(base, len) && LEAVES.load(Ordering::Acquire) == 0 {
-        return;
+    if !tracked {
+        // SAFETY: the title's VirtualFree arguments.
+        return unsafe { victory_gpu::title_virtual_free(base, len, kind) };
     }
     let mut physical = super::physical();
-    let _changing = victory_gpu::title_memory_remapping();
-    take(&mut physical, base, len);
+    let pages = &mut *physical;
+    // SAFETY: the title's arguments. The callbacks settle earlier unmaps and
+    // withdraw bookkeeping without retaking either mapping lock.
+    let freed = unsafe {
+        victory_gpu::title_virtual_free_with(base, len, kind, |bytes| {
+            // Complete earlier unmaps that were already committed by the title.
+            settle(pages, base, bytes);
+            move || {
+                if kind == super::MEM_RELEASE && bytes != 0 {
+                    trim_reservation(base, bytes);
+                }
+                take(pages, base, bytes);
+            }
+        })
+    };
+    if freed == 0 {
+        // SAFETY: preserve the OS error through release of the page lock.
+        let error = unsafe { GetLastError() };
+        drop(physical);
+        // SAFETY: restore the calling thread's saved error.
+        unsafe { SetLastError(error) };
+    }
+    freed
 }
 
 /// The kernel is about to write title memory `[at, at + len)` (a file read):
@@ -2168,7 +2215,7 @@ mod tests {
         at as usize
     }
 
-    fn state(at: usize) -> u32 {
+    fn query(at: usize) -> MEMORY_BASIC_INFORMATION {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -2176,7 +2223,11 @@ mod tests {
             unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) },
             0
         );
-        info.State
+        info
+    }
+
+    fn state(at: usize) -> u32 {
+        query(at).State
     }
 
     /// The first word of the page at `at`, read through the table as our GPU
@@ -2341,13 +2392,120 @@ mod tests {
             Some(true)
         );
         assert_eq!(mapped_at(heap), Some(true));
-        title_virtual_free(heap as *mut c_void, 0, MEM_RELEASE);
+        // Return the fault-mapped view to its placeholder before releasing it.
+        assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
+        assert_eq!(mapped_at(heap + PAGE), Some(false));
+        assert_ne!(title_virtual_free(heap as *mut c_void, 0, MEM_RELEASE), 0);
+        assert_eq!(mapped_at(heap + PAGE), Some(false));
+        assert_ne!(title_virtual_free((heap + PAGE) as *mut c_void, 0, MEM_RELEASE), 0);
         assert!(table().range(heap..heap + 4 * PAGE).next().is_none());
         assert_eq!(
             XMemMapPhysicalPages(pool as *mut c_void, 2, std::ptr::null()),
             pool as *mut c_void
         );
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    struct EnableTable;
+    impl EnableTable {
+        fn new() -> Self {
+            ENABLED_IN_TEST.set(true);
+            Self
+        }
+    }
+    impl Drop for EnableTable {
+        fn drop(&mut self) {
+            ENABLED_IN_TEST.set(false);
+        }
+    }
+
+    #[test]
+    fn rejected_cross_reservation_decommit_keeps_the_live_soft_view() {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+
+        let _alone = alone();
+        let _enabled = EnableTable::new();
+        let pages = allocate(1);
+        let pool = reserve(1);
+        let heap = reserve(2);
+        scatter(pool, &pages);
+        assert!(write_physical(&pages, 0, &83u64.to_le_bytes()));
+        assert_eq!(copies(&[(heap as u64, pool as u64, PAGE as u64)]), Some(true));
+        // Map the first page into its own placeholder. The following page
+        // remains a distinct reservation.
+        assert!(map_now(heap));
+        // SAFETY: the first page is mapped.
+        assert_eq!(unsafe { word(heap).read_volatile() }, 83);
+        assert_eq!(mapped_at(heap), Some(true));
+        assert_eq!(state(heap + PAGE), MEM_RESERVE);
+        assert_ne!(query(heap).AllocationBase, query(heap + PAGE).AllocationBase);
+        let address = (heap + PAGE - 1) as *mut c_void;
+        // SAFETY: the requested two bytes cross the reservation boundary.
+        let native = unsafe { VirtualFree(address, 2, MEM_DECOMMIT) };
+        // SAFETY: read the error before any other Win32 call.
+        let expected = unsafe { GetLastError() };
+        assert_eq!(native, 0);
+        let wrapped = title_virtual_free(address, 2, MEM_DECOMMIT);
+        // SAFETY: as above, for the wrapper result.
+        let error = unsafe { GetLastError() };
+        assert_eq!((wrapped, error), (0, expected));
+        assert_eq!(reservation(heap), Some((heap, 2 * PAGE, false)));
+        assert_eq!(mapped_at(heap), Some(true));
+        assert_eq!(through_table(heap), Some(83));
+        // SAFETY: the failed call left the same view mapped.
+        assert_eq!(unsafe { word(heap).read_volatile() }, 83);
+        assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
+        assert_ne!(title_virtual_free(heap as *mut _, 0, MEM_RELEASE), 0);
+        assert_ne!(title_virtual_free((heap + PAGE) as *mut _, 0, MEM_RELEASE), 0);
+        scatter(pool, &[0]);
+        settled();
+        assert_ne!(title_virtual_free(pool as *mut _, 0, MEM_RELEASE), 0);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn releasing_a_split_placeholder_keeps_the_neighboring_soft_mapping() {
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRESERVE_PLACEHOLDER};
+
+        let _alone = alone();
+        let _enabled = EnableTable::new();
+        let pages = allocate(1);
+        let pool = reserve(1);
+        let heap = reserve(2);
+        let next = heap + PAGE;
+        scatter(pool, &pages);
+        assert!(write_physical(&pages, 0, &83u64.to_le_bytes()));
+        assert_ne!(
+            title_virtual_free(heap as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+            0
+        );
+        assert_eq!(query(heap).AllocationBase as usize, heap);
+        assert_eq!(query(next).AllocationBase as usize, next);
+        assert_eq!(
+            copies(&[
+                (heap as u64, pool as u64, PAGE as u64),
+                (next as u64, pool as u64, PAGE as u64),
+            ]),
+            Some(true)
+        );
+
+        assert_ne!(title_virtual_free(heap as *mut _, 0, MEM_RELEASE), 0);
+        assert_eq!(state(heap), MEM_FREE);
+        assert_eq!(mapped_at(heap), None);
+        assert_eq!(reservation(heap), None);
+        assert_eq!(state(next), MEM_RESERVE);
+        assert_eq!(mapped_at(next), Some(false));
+        assert_eq!(through_table(next), Some(83));
+        assert_eq!(reservation(next), Some((next, PAGE, false)));
+
+        assert_ne!(title_virtual_free(next as *mut _, 0, MEM_RELEASE), 0);
+        assert_eq!(mapped_at(next), None);
+        assert_eq!(reservation(next), None);
+        scatter(pool, &[0]);
+        settled();
+        assert_ne!(title_virtual_free(pool as *mut _, 0, MEM_RELEASE), 0);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
     }
 
     /// With the table off the title's maps take the path of 11:55

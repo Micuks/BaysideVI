@@ -4058,7 +4058,12 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        let owns_memory = match &resource.backing {
+            Backing::Committed(memory) => memory.attributes.is_none(),
+            Backing::Placed { .. } => true,
+            Backing::Address(_) => false,
+        };
+        crate::shadow::register(at, resource.data() as u64, desc.width, owns_memory);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -6194,15 +6199,6 @@ float4 lit() : SV_Target { return 1.0; }
         };
         let state = host_copy(depth).unwrap().state.load(Relaxed);
         let state = D3D12_RESOURCE_STATES(state as i32);
-        let colour = host.rtv(Some(&target), None);
-        let depth_view = host.dsv(
-            host_depth,
-            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
-                Format: DXGI_FORMAT(45),
-                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            }),
-        );
         let back = host.new_list().unwrap();
         // SAFETY: an open list and live resources and views.
         unsafe {
@@ -6210,10 +6206,21 @@ float4 lit() : SV_Target { return 1.0; }
             if state != tested {
                 l.ResourceBarrier(&[moved(host_depth, state, tested)]);
             }
+            let views = host.target_views();
+            let colour = views.rtv(0, Some(&target), None);
+            let depth_view = views.dsv(
+                host_depth,
+                Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT(45),
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                }),
+            );
             l.ClearRenderTargetView(colour, &[0.0; 4], None);
             l.SetGraphicsRootSignature(&signature);
             l.SetPipelineState(&pipeline);
             l.OMSetRenderTargets(1, Some(&colour), false, Some(&depth_view));
+            drop(views);
             l.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,

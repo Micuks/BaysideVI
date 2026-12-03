@@ -389,6 +389,27 @@ impl Notes {
         out
     }
 
+    /// Whether any page in `[first, last)` has a write stamp strictly newer
+    /// than `since`. Stops on the first match without allocating.
+    fn any_newer(&self, first: usize, last: usize, since: u64) -> bool {
+        if since == 0 {
+            return true;
+        }
+        match piece_range(first, last) {
+            Some(range) => range.into_iter().any(|piece| {
+                let (from, to) = piece_of(first, last, piece);
+                let s = self.read(shard_of(from));
+                s.written.range(from..to).any(|(_, &w)| w > since)
+            }),
+            None => (0..SHARDS).any(|shard| {
+                self.read(shard)
+                    .written
+                    .range(first..last)
+                    .any(|(_, &w)| w > since)
+            }),
+        }
+    }
+
     /// The parts `shards` (a bit each), held until dropped: for writing
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
@@ -501,6 +522,34 @@ impl Held<'_> {
                 let mut all = all;
                 all.sort_unstable();
                 all
+            }
+        }
+    }
+
+    /// Whether any page in `[first, last)` has a write stamp strictly newer
+    /// than `since`; their parts held. Stops on the first match without allocating.
+    fn any_newer(&self, first: usize, last: usize, since: u64) -> bool {
+        if since == 0 {
+            return true;
+        }
+        match piece_range(first, last) {
+            Some(range) => range.into_iter().any(|piece| {
+                let (from, to) = piece_of(first, last, piece);
+                self.shard(from)
+                    .written
+                    .range(from..to)
+                    .any(|(_, &w)| w > since)
+            }),
+            None => {
+                if self.write.is_empty() {
+                    self.read
+                        .iter()
+                        .any(|s| s.written.range(first..last).any(|(_, &w)| w > since))
+                } else {
+                    self.write
+                        .iter()
+                        .any(|s| s.written.range(first..last).any(|(_, &w)| w > since))
+                }
             }
         }
     }
@@ -2017,6 +2066,141 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     writes_of_views(start, end, guarded)
 }
 
+/// Allocation-free counterpart to [`writes`] for callers that only need the
+/// fresh asking epoch and whether any page in `[start, end)` was written after
+/// `since` (always `true` when `since == 0`). Preserves all kernel write-watch
+/// reset, guard, and soft-table semantics.
+pub(crate) fn changed_since(start: usize, end: usize, since: u64, guarded: bool) -> Option<(u64, bool)> {
+    if gpu_only(start, end) {
+        return Some((next_asking(), since == 0));
+    }
+    if crate::soft::involved(start, end) {
+        if let Some(known) = crate::soft::changed_since(start, end, since) {
+            return Some(known);
+        }
+        crate::soft::before_merge(start, end);
+        return changed_since_of_views(start, end, since, guarded)
+            .map(|(now, changed)| (now, changed || crate::soft::any_stamp_after(start, end, since)));
+    }
+    changed_since_of_views(start, end, since, guarded)
+}
+
+fn changed_since_of_views(start: usize, end: usize, since: u64, guarded: bool) -> Option<(u64, bool)> {
+    if gpu_only(start, end) {
+        return Some((next_asking(), since == 0));
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let ahead = |j: &Journal| {
+        j.ahead
+            .holds(first, last)
+            .then(|| (j.ahead_asked, j.notes.any_newer(first, last, since)))
+    };
+    let fresh = || {
+        let j = journal();
+        let shards = shards_of(first, last);
+        // Zero-allocation fast path for the overwhelmingly common single-shard query.
+        if shards.count_ones() == 1 {
+            let shard = shards.trailing_zeros() as usize;
+            let guard = j.notes.read(shard);
+            let now = next_asking();
+            let changed = since == 0
+                || guard.written.range(first..last).any(|(_, &w)| w > since);
+            return (now, changed);
+        }
+        let held = j.notes.hold(shards, false);
+        (next_asking(), held.any_newer(first, last, since))
+    };
+    if let Some(known) = ahead(&journal()) {
+        return Some(known);
+    }
+    if local_ahead_holds(first, last) {
+        return Some(fresh());
+    }
+    if guarded && published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        return Some(fresh());
+    }
+    if !guarded && refused_as_view(start, end) {
+        return None;
+    }
+    let _range = Asking::hold(first, last);
+    if let Some(known) = ahead(&journal()) {
+        return Some(known);
+    }
+    if local_ahead_holds(first, last) {
+        return Some(fresh());
+    }
+    let mut guards_asked = false;
+    let protected = guarded && light() && PROTECTED.any(first, last);
+    let viewed = guarded && !protected && known_views(first, last);
+    if viewed {
+        port6_count(P6_NOT_ASKED, 1);
+    }
+    let refused = protected || viewed;
+    let pages = match if refused { None } else { kernel_written(first, last) } {
+        Some(pages) => pages,
+        None => {
+            guards_asked = true;
+            if !guarded {
+                return None;
+            }
+            #[cfg(feature = "diagnostics")]
+            let guarding = std::time::Instant::now();
+            let mut written = guard(first * PAGE, last * PAGE)
+                .map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            if written.is_none() && viewed {
+                (first..last).for_each(|block| VIEWS.clear(block));
+                if let Some(pages) = kernel_written(first, last) {
+                    guards_asked = false;
+                    written = Some(pages);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                let us = guarding.elapsed().as_micros() as u64;
+                add(C::GuardUs, us);
+                if written.is_some() {
+                    add(C::Watches, 1);
+                    add(C::WatchUs, us);
+                    slow(us);
+                }
+            }
+            written?
+        }
+    };
+    if pages.is_empty() {
+        return Some(fresh());
+    }
+    let answer = if port_journal() {
+        let j = journal();
+        let mut held = j
+            .notes
+            .hold(shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0)), true);
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            held.note(page, parts, now);
+        }
+        port7_count(P7_SHARED_NOTES, 1);
+        (now, held.any_newer(first, last, since))
+    } else {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            j.notes.note(page, parts, now);
+        }
+        (now, j.notes.any_newer(first, last, since))
+    };
+    if guards_asked && light() {
+        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    }
+    Some(answer)
+}
+
 /// [`writes`] as the guards and the kernel answer it.
 fn writes_of_views(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     // Only the GPU uses it: watched, and never written by the title. (No
@@ -2451,6 +2635,11 @@ pub(crate) fn port_guard_line(frames: f64) {
     );
 }
 
+/// Whether `[start, end)` is currently guarded read-only and published clean.
+pub(crate) fn is_published(start: usize, end: usize) -> bool {
+    published(start, end)
+}
+
 /// The blocks known to be view memory (renderer port #6): guarded by us
 /// once, or found a view by [`guard`]. The kernel refuses to ask about them
 /// (its write watch is not kept for views), and with the switch such a
@@ -2501,11 +2690,12 @@ pub fn title_memory_gpu_only(at: usize, len: usize) {
         return;
     }
     // Whole blocks only: a block shared with other memory stays watched.
+    let mut ranges = GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let (first, last) = (at.div_ceil(BLOCK), (at + len) / BLOCK);
     for block in first..last {
         GPU_ONLY.set(block);
     }
-    GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
+    ranges.push((at, len));
     ANY_GPU_ONLY.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -2515,22 +2705,27 @@ pub(crate) fn gpu_only(start: usize, end: usize) -> bool {
     ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) && GPU_ONLY.all(start / BLOCK, end.div_ceil(BLOCK))
 }
 
-/// `[at, at + len)` was freed (`len` 0: the whole reservation at `at`): no
-/// longer GPU-only.
-fn gpu_only_freed(at: usize, len: usize) {
-    if !ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let mut ranges = GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+/// Pins GPU-only registrations through a free so address reuse cannot make
+/// cleanup erase a replacement allocation's registration.
+fn gpu_only_freeing() -> Option<std::sync::MutexGuard<'static, Vec<(usize, usize)>>> {
+    (ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) || gpu_only_on())
+        .then(|| GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// `[at, at + len)` was freed (`len` 0: the whole reservation at `at`).
+fn gpu_only_freed(ranges: &mut Vec<(usize, usize)>, at: usize, len: usize) {
     let len = if len == 0 {
         ranges.iter().find(|r| r.0 == at).map_or(0, |r| r.1)
     } else {
         len
     };
-    ranges.retain(|r| !(r.0 >= at && r.0 + r.1 <= at + len));
-    for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
-        GPU_ONLY.clear(block);
-    }
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    ranges.retain(|&(base, bytes)| {
+        let to = base.saturating_add(bytes);
+        GPU_ONLY.clear_range(first.max(base.div_ceil(BLOCK)), last.min(to / BLOCK));
+        !(base >= at && to <= end)
+    });
 }
 
 /// Title memory the title asked to be write-combined (its protection's
@@ -2597,8 +2792,12 @@ pub(crate) fn guard_classes_line(frames: f64) -> String {
 }
 
 /// A bit per block of the address space, in pieces made when first needed
-/// and never let go.
-struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
+/// and never let go. Tracks `max_piece` (highest allocated piece index + 1) so
+/// open-ended scans stop immediately when empty or past the allocated range.
+struct Bits {
+    pieces: [std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES],
+    max_piece: std::sync::atomic::AtomicUsize,
+}
 
 /// The bits of 4 GiB.
 type BitsPiece = [std::sync::atomic::AtomicU64; Bits::WORDS];
@@ -2609,19 +2808,23 @@ impl Bits {
     const PIECES: usize = 1 << 15;
 
     const fn new() -> Bits {
-        Bits([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES])
+        Bits {
+            pieces: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES],
+            max_piece: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     fn piece(&self, word: usize) -> Option<&BitsPiece> {
-        let piece = self.0.get(word / Bits::WORDS)?.load(std::sync::atomic::Ordering::Acquire);
+        let piece = self.pieces.get(word / Bits::WORDS)?.load(std::sync::atomic::Ordering::Acquire);
         // SAFETY: null, or a piece made by `set`, which is never freed.
         unsafe { piece.as_ref() }
     }
 
     fn set(&self, block: usize) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
         let word = block / 64;
-        let Some(place) = self.0.get(word / Bits::WORDS) else {
+        let piece_idx = word / Bits::WORDS;
+        let Some(place) = self.pieces.get(piece_idx) else {
             return;
         };
         if place.load(Acquire).is_null() {
@@ -2632,6 +2835,7 @@ impl Bits {
                 drop(unsafe { Box::from_raw(piece) });
             }
         }
+        self.max_piece.fetch_max(piece_idx + 1, Release);
         if let Some(piece) = self.piece(word) {
             piece[word % Bits::WORDS].fetch_or(1 << (block % 64), SeqCst);
         }
@@ -2644,9 +2848,10 @@ impl Bits {
 
     /// Sets it; whether it was set before (`None`: out of the address space).
     fn set_was(&self, block: usize) -> Option<bool> {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
         let word = block / 64;
-        let place = self.0.get(word / Bits::WORDS)?;
+        let piece_idx = word / Bits::WORDS;
+        let place = self.pieces.get(piece_idx)?;
         if place.load(Acquire).is_null() {
             let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
             let piece = Box::into_raw(piece);
@@ -2655,6 +2860,7 @@ impl Bits {
                 drop(unsafe { Box::from_raw(piece) });
             }
         }
+        self.max_piece.fetch_max(piece_idx + 1, Release);
         let bit = 1 << (block % 64);
         self.piece(word).map(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0)
     }
@@ -2668,9 +2874,13 @@ impl Bits {
     }
 
     /// Those set of `[first, last)`, in order (`last` at most the address
-    /// space's end).
+    /// space's end, bounded by allocated pieces).
     fn set_in(&self, first: usize, last: usize) -> impl Iterator<Item = usize> + '_ {
-        let last = last.min(Bits::PIECES * Bits::WORDS * 64).max(first);
+        let max_blocks = self
+            .max_piece
+            .load(std::sync::atomic::Ordering::Acquire)
+            .saturating_mul(Bits::WORDS * 64);
+        let last = last.min(max_blocks).max(first);
         let mut word = first / 64;
         let end = last.div_ceil(64);
         let mut bits = 0u64;
@@ -2697,7 +2907,8 @@ impl Bits {
 
     /// How many are set.
     fn count(&self) -> usize {
-        self.0
+        let used = self.max_piece.load(std::sync::atomic::Ordering::Acquire);
+        self.pieces[..used]
             .iter()
             .filter_map(|p| {
                 // SAFETY: null, or a piece made by `set`, which is never freed.
@@ -2727,6 +2938,29 @@ impl Bits {
             // Ahead of the protection's change, and seen by whoever the
             // writer tells of its write.
             piece[word % Bits::WORDS].fetch_and(!(1 << (block % 64)), std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Clears tracking bits by words, skipping chunks that were never set.
+    fn clear_range(&self, first: usize, last: usize) {
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
+        let last = last.min(self.max_piece.load(Acquire) * Bits::WORDS * 64);
+        if first >= last {
+            return;
+        }
+        let end = last.div_ceil(64);
+        let mut word = first / 64;
+        while word < end {
+            if let Some(piece) = self.piece(word) {
+                let bits = &piece[word % Bits::WORDS];
+                let set = bits.load(Acquire) & in_word(word * 64, first, last);
+                if set != 0 {
+                    bits.fetch_and(!set, SeqCst);
+                }
+                word += 1;
+            } else {
+                word = (word / Bits::WORDS + 1) * Bits::WORDS;
+            }
         }
     }
 
@@ -5397,53 +5631,52 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    let end = if len == 0 {
+        watched_free_end(at, || allocation_end(at, at))
+    } else {
+        at.saturating_add(len)
+    };
+    let _released = crate::inplace::title_memory_released(at, || native_free_end(at, len, || allocation_end(at, at)));
+    if let Some(mut ranges) = gpu_only_freeing() {
+        gpu_only_freed(&mut ranges, at, len);
+    }
+    forget_freed(at, len, end);
+}
+
+/// Only look for an entire reservation when there is view bookkeeping for it.
+fn watched_free_end(at: usize, whole_end: impl FnOnce() -> usize) -> usize {
+    let first = at / BLOCK;
+    if VIEWS.any(first, first + 1) {
+        return whole_end();
+    }
+    let g = guards_shared();
+    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+    noted.into_iter().flatten().min().map_or(at, |page| allocation_end(at, page * BLOCK))
+}
+
+fn forget_freed(at: usize, len: usize, end: usize) {
     if len != 0 {
         note_our_write(at, len);
     } else {
         note_global_our_write();
     }
-    gpu_only_freed(at, len);
-    // Title memory in place there (`crate::inplace`): let go first, so the
-    // heap on its pages does not refuse the call. (Asked of Windows only
-    // with something in place.)
-    crate::inplace::title_memory_released(at, || if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) });
-    if len != 0 {
-        forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+    if end <= at {
+        return;
     }
     let first = at / BLOCK;
+    let end = end.div_ceil(BLOCK);
+    forget_views(first, end);
     {
         let g = guards_shared();
-        if len != 0 {
-            guards_settled(&g, first, at.saturating_add(len).div_ceil(BLOCK));
-        }
-        let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
-        let Some(noted) = noted.into_iter().flatten().min() else {
-            return;
-        };
-        let end = if len != 0 {
-            at.saturating_add(len).div_ceil(BLOCK)
-        } else {
-            allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
-        };
-        if noted >= end {
+        guards_settled(&g, first, end);
+        if g.protected.range(first..end).next().is_none()
+            && g.absent.range(first..end).next().is_none()
+            && g.foreign.range(first..end).next().is_none()
+        {
             return;
         }
     }
     let mut g = guards();
-    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
-    let Some(noted) = noted.into_iter().flatten().min() else {
-        return;
-    };
-    let end = if len != 0 {
-        at.saturating_add(len).div_ceil(BLOCK)
-    } else {
-        allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
-    };
-    if noted >= end {
-        return;
-    }
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
         g.absent.remove(block);
@@ -5455,9 +5688,132 @@ pub fn title_memory_freed(at: usize, len: usize) {
     for block in foreign {
         g.foreign.remove(&block);
     }
-    // (Memory that is still a view is not freed by that call, which fails:
-    // it must not stay read-only.)
-    open(&g, at, end * BLOCK);
+    open(&g, at, end.saturating_mul(BLOCK));
+}
+
+/// Free title memory while DXR cannot resolve or write to it. The guard
+/// covers the extent query, the OS call and retirement of successful frees.
+///
+/// # Safety
+///
+/// The arguments come from the title's VirtualFree call and any memory
+/// it can successfully free belongs to the title.
+pub unsafe fn title_virtual_free(at: usize, len: usize, kind: u32) -> windows_sys::core::BOOL {
+    // SAFETY: the caller supplies the title's native arguments.
+    unsafe { virtual_free(at, len, kind, None::<fn(usize) -> fn()>) }
+}
+
+/// As [`title_virtual_free`], preparing the runtime's bookkeeping with the
+/// byte length (the native allocation's length for a release) and committing
+/// it on success. Both callbacks run with the mapping lock held.
+///
+/// # Safety
+///
+/// As for [`title_virtual_free`]. Neither callback may reacquire the mapping
+/// lock, and the commit callback must not access the freed pages.
+pub unsafe fn title_virtual_free_with<C: FnOnce()>(
+    at: usize,
+    len: usize,
+    kind: u32,
+    prepare: impl FnOnce(usize) -> C,
+) -> windows_sys::core::BOOL {
+    // SAFETY: the caller supplies the title's native arguments.
+    unsafe { virtual_free(at, len, kind, Some(prepare)) }
+}
+
+unsafe fn virtual_free<C: FnOnce()>(
+    at: usize,
+    len: usize,
+    kind: u32,
+    prepare: Option<impl FnOnce(usize) -> C>,
+) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, VirtualFree};
+
+    let valid = at != 0
+        && at.checked_add(len).is_some()
+        && (kind == MEM_DECOMMIT || (kind == MEM_RELEASE && len == 0));
+    if !valid {
+        // SAFETY: forward the title's arguments to the OS unchanged.
+        return unsafe { VirtualFree(at as *mut _, len, kind) };
+    }
+    let changing = crate::dxr::title_memory_freeing()
+        .or_else(|| (prepare.is_some() || crate::inplace::level() != 0).then(title_memory_remapping));
+    let end = std::cell::OnceCell::new();
+    let whole_end = || *end.get_or_init(|| allocation_end(at, at));
+    let committed = prepare.map(|prepare| prepare(if len == 0 { whole_end() - at } else { len }));
+    let extent = if changing.is_some() && crate::dxr::has_active_tickets() {
+        let first = at / KERNEL_PAGE * KERNEL_PAGE;
+        let end = if len == 0 {
+            whole_end()
+        } else {
+            (at + len).div_ceil(KERNEL_PAGE).saturating_mul(KERNEL_PAGE)
+        };
+        Some((first, end.saturating_sub(first)))
+    } else {
+        None
+    };
+    // Address-backed D3D12 heaps lock native pages against VirtualFree.
+    let released = crate::inplace::title_memory_released(at, || native_free_end(at, len, whole_end));
+    let watched_end = if len == 0 {
+        end.get().copied().unwrap_or_else(|| watched_free_end(at, whole_end))
+    } else {
+        at + len
+    };
+    let gpu_only = gpu_only_freeing();
+    // SAFETY: the title supplies the address, size and free type.
+    let freed = unsafe { VirtualFree(at as *mut _, len, kind) };
+    if freed != 0 {
+        if let Some(mut ranges) = gpu_only {
+            gpu_only_freed(&mut ranges, at, len);
+        }
+        forget_freed(at, len, watched_end);
+        if let Some((first, bytes)) = extent {
+            crate::dxr::memory_changed(first, bytes);
+        }
+        if let Some(committed) = committed {
+            committed();
+        }
+    } else {
+        // SAFETY: capture the calling thread's error before cleanup.
+        let error = unsafe { GetLastError() };
+        drop(committed);
+        drop(gpu_only);
+        if let Some(released) = released {
+            released.restore();
+        }
+        drop(changing);
+        // SAFETY: restore the error from the failed call for the title.
+        unsafe { SetLastError(error) };
+    }
+    freed
+}
+
+/// Only detach address-backed heaps if the requested free lies in one
+/// private reservation. A section view is unmapped by a different API.
+fn native_free_end(at: usize, len: usize, whole_end: impl FnOnce() -> usize) -> usize {
+    use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+    let Some(first) = memory_info(at).filter(|info| info.Type == MEM_PRIVATE && !info.AllocationBase.is_null()) else {
+        return at;
+    };
+    if len == 0 {
+        return if first.AllocationBase as usize == at { whole_end() } else { at };
+    }
+    let end = at.saturating_add(len);
+    if memory_info(end - 1).is_some_and(|info| info.Type == MEM_PRIVATE && info.AllocationBase == first.AllocationBase) {
+        end
+    } else {
+        at
+    }
+}
+
+fn memory_info(address: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    (n != 0).then_some(info)
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
@@ -5468,12 +5824,12 @@ fn allocation_end(at: usize, inside: usize) -> usize {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-        (n != 0 && info.AllocationBase as usize == at)
+        (n != 0 && !info.AllocationBase.is_null() && info.AllocationBase as usize == at)
             .then(|| (info.BaseAddress as usize).saturating_add(info.RegionSize))
     };
     let mut end = at;
     let mut next = ask(inside.max(at));
-    while let Some(to) = next {
+    while let Some(to) = next.filter(|&to| to > end) {
         end = to;
         next = ask(to);
     }
@@ -5494,6 +5850,7 @@ fn forget_views(first: usize, last: usize) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> GuardsAlone {
+    crate::dxr::memory_changed(at, len);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -7164,9 +7521,41 @@ mod gpu_only_tests {
         assert!(!gpu_only(0x7d00_0000_0000, 0x7d00_0000_1000));
         let (_, written) = writes(at, at + 3 * BLOCK, true).expect("watched");
         assert!(written.is_empty());
-        gpu_only_freed(at, 0);
+        gpu_only_freed(&mut GPU_ONLY_RANGES.lock().unwrap(), at, 0);
         assert!(!gpu_only(at, at + BLOCK));
         assert!(GPU_ONLY_RANGES.lock().unwrap().iter().all(|r| r.0 != at));
+    }
+
+    #[test]
+    fn rejected_cross_reservation_decommit_keeps_gpu_only_memory() {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let _one = crate::watch::one_test_at_a_time();
+        // SAFETY: a private reservation for the test.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!page.is_null());
+        let at = page as usize;
+        GPU_ONLY.set(at / BLOCK);
+        GPU_ONLY_RANGES.lock().unwrap().push((at, BLOCK));
+        ANY_GPU_ONLY.store(true, std::sync::atomic::Ordering::Release);
+
+        // SAFETY: the extra byte extends outside the test's reservation.
+        let native = unsafe { VirtualFree(page, BLOCK + 1, MEM_DECOMMIT) };
+        // SAFETY: reads the error from that call.
+        let expected = unsafe { GetLastError() };
+        assert_eq!(native, 0);
+        // SAFETY: the same cross-reservation free through the GPU wrapper.
+        let wrapped = unsafe { super::title_virtual_free(at, BLOCK + 1, MEM_DECOMMIT) };
+        // SAFETY: reads the wrapper's error before further API calls.
+        let error = unsafe { GetLastError() };
+        assert_eq!((wrapped, error), (0, expected));
+        assert!(gpu_only(at, at + BLOCK));
+        assert!(GPU_ONLY_RANGES.lock().unwrap().contains(&(at, BLOCK)));
+        // SAFETY: a release of exactly the test's reservation.
+        assert_ne!(unsafe { super::title_virtual_free(at, 0, MEM_RELEASE) }, 0);
+        assert!(!gpu_only(at, at + BLOCK));
     }
 }
 
@@ -7952,7 +8341,7 @@ mod port7_tests {
                     .collect();
                 all.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            let mut by_page: std::collections::HashMap<usize, Vec<u64>> = Default::default();
+            let mut by_page: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
             for (noted, _) in &logs {
                 for &(p, n) in noted {
                     by_page.entry(p).or_default().push(n);
@@ -7963,7 +8352,7 @@ mod port7_tests {
             for (_, read) in &logs {
                 for (first, last, now, seen) in read {
                     let seen: std::collections::HashMap<usize, u64> = seen.iter().copied().collect();
-                    for (&p, ns) in by_page.iter().filter(|(p, _)| (*first..*last).contains(*p)) {
+                    for (&p, ns) in by_page.range(*first..*last) {
                         // The highest note below the reader's number.
                         let below = ns.partition_point(|n| n < now);
                         if below > 0 {

@@ -114,6 +114,9 @@ fn env_f32(name: &str) -> Option<f32> {
 /// The stand-in's level for the indirect light (`crate::ambient`): the
 /// estimate's share or the constant, whichever `VICTORY_AMBIENT` set.
 pub(crate) static AMBIENT_LEVEL: LiveF32 = LiveF32::new("VICTORY_AMBIENT", ambient_at_start);
+#[cfg(windows)]
+pub(crate) static MIRROR_AMBIENT: LiveF32 =
+    LiveF32::new("VICTORY_MIRROR_AMBIENT", crate::mirror::level_at_start);
 
 #[cfg(windows)]
 fn ambient_at_start() -> f32 {
@@ -418,7 +421,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 30] = [
+    static ENTRIES: &[Entry] = &[
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -522,6 +525,14 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Secondary views",
             description: "Fills black probe misses and bounds indoor sky spikes in views where screen probes do not run (pause menu, wardrobe, mirrors). 0 leaves the title's.",
             kind: number(&AMBIENT_SECONDARY, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        #[cfg(windows)]
+        Entry {
+            group: "Lighting",
+            label: "Mirror ambient light",
+            description: "Adds the room's ambient light to mirrors while the ray-tracing builder is disabled. 0 disables.",
+            kind: number(&MIRROR_AMBIENT, 0.0, 16.0, 2, "×"),
             apply: None,
         },
         Entry {
@@ -630,7 +641,7 @@ pub(crate) fn entries() -> &'static [Entry] {
             apply: Some(framegen_changed),
         },
     ];
-    &ENTRIES
+    ENTRIES
 }
 
 /// The `VICTORY_*` variables of the environment, which the menu shows as

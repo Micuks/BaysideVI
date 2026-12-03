@@ -390,7 +390,7 @@ pub(crate) fn release_held(all: bool) {
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
-                                        host.execute(&runs);
+                                        host.execute_deferring_uav_drain(&runs);
                                         true
                                     }
                                     None => false,
@@ -430,6 +430,8 @@ pub(crate) fn release_held(all: bool) {
             break;
         }
     }
+    drop(_one);
+    crate::host::drain_uavs_if_unscheduled();
 }
 
 /// Before a submission of ours that is waited for, or a wait for flights by
@@ -481,6 +483,21 @@ pub(crate) fn behind_line(frames: f64) {
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
     wait.met() || (crate::host::late() && crate::host::late_met(wait))
+}
+
+/// Non-blocking counterpart to [`value_met`]: returns `None` when in-flight
+/// GPU work may write the waited address in an untracked way and settling
+/// would be required to know.
+#[cfg(windows)]
+fn value_met_now(wait: &crate::list::ValueWait) -> Option<bool> {
+    if wait.met() {
+        return Some(true);
+    }
+    if crate::host::late() {
+        crate::host::late_met_known(wait)
+    } else {
+        Some(false)
+    }
 }
 
 fn queue<'a>(this: This) -> &'a Queue {

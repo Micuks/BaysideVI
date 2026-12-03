@@ -150,8 +150,8 @@ pub extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
     LoadLibraryExW(name, std::ptr::null_mut(), 0)
 }
 
-/// Looks up our implementations behind a pseudo handle; real modules go to
-/// the host.
+/// Looks up our implementations behind pseudo handles and applies import
+/// wrappers to matching exports of real modules.
 pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
     // `NULL` is the process's exe, which for the title is its own image.
     let module = if module.is_null() {
@@ -160,7 +160,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        return module_export(module, name, host::get_proc_address);
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -182,11 +182,34 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+fn module_export(
+    module: *mut c_void,
+    name: *const u8,
+    lookup: impl FnOnce(*mut c_void, *const u8) -> *mut c_void,
+) -> *mut c_void {
+    let Some(path) = runtime::image_path(module as usize) else {
+        return host_override(module, name).unwrap_or_else(|| lookup(module, name));
+    };
+    let address = lookup(module, name);
+    let dll = crate::bvh_probe::BUILDER_DLL;
+    if !address.is_null()
+        && (name as usize) >= 0x1_0000
+        && path.file_name().is_some_and(|file| file.eq_ignore_ascii_case(dll))
+    {
+        // SAFETY: a successful named lookup used the title's NUL-terminated name.
+        let name = unsafe { CStr::from_ptr(name.cast()) };
+        if let Ok(name) = name.to_str() {
+            return crate::bvh_probe::wrap_export(dll, name, address as usize) as *mut c_void;
+        }
+    }
+    address
+}
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() || runtime::image_path(module as usize).is_some() {
+    if module.is_null() {
         return None;
     }
     let symbol = if (name as usize) < 0x1_0000 {
@@ -786,6 +809,56 @@ mod tests {
 
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    #[test]
+    fn builder_module_name_uses_the_same_export_wrapper_as_import_binding() {
+        use crate::bvh_probe::BuilderWatch;
+        use victory_loader::{ImportResolver, Provenance, Resolution};
+        use victory_pe::ImportSymbol;
+
+        struct Export(usize);
+        impl ImportResolver for Export {
+            fn resolve(&self, _: &str, _: &ImportSymbol) -> Resolution {
+                Resolution::Found {
+                    address: self.0,
+                    provenance: Provenance::Title,
+                }
+            }
+        }
+        extern "system" fn copy(_: usize, _: usize, _: u64, _: u64, _: u32) {}
+
+        let dll = "xBoXbVhBuIlDeR.DlL";
+        let name = c"?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
+        let symbol = ImportSymbol::Name {
+            hint: 0,
+            name: name.to_str().unwrap().into(),
+        };
+        let base = 0x7300_0000_0000usize;
+        runtime::set_image_path(base, &std::path::Path::new("title").join(dll));
+        let module = base as *mut c_void;
+        let raw = copy as *const () as usize;
+        let lookup = |_, _| raw as *mut c_void;
+        let Resolution::Found { address, .. } =
+            (BuilderWatch { inner: &Export(raw) }).resolve(dll, &symbol)
+        else {
+            panic!("the test resolver supplies the builder export");
+        };
+        assert_eq!(
+            module_export(module, name.as_ptr().cast(), lookup) as usize,
+            address
+        );
+        assert_eq!(
+            module_export(module, std::ptr::without_provenance(1), lookup) as usize,
+            raw
+        );
+        assert!(module_export(module, name.as_ptr().cast(), |_, _| std::ptr::null_mut()).is_null());
+        runtime::set_image_path(base, std::path::Path::new("title/Other.dll"));
+        assert_eq!(
+            module_export(module, name.as_ptr().cast(), lookup) as usize,
+            raw
+        );
+        runtime::forget_image(base);
     }
 
     #[cfg(windows)]

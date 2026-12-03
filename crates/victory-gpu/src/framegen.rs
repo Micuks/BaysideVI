@@ -1502,11 +1502,14 @@ impl Swap {
                         read,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                     )]);
-                    l.ClearRenderTargetView(
-                        host.rtv(Some(full), None),
-                        &[0.0, 0.0, 0.0, 1.0],
-                        None,
-                    );
+                    {
+                        let views = host.target_views();
+                        l.ClearRenderTargetView(
+                            views.rtv(0, Some(full), None),
+                            &[0.0, 0.0, 0.0, 1.0],
+                            None,
+                        );
+                    }
                     l.ResourceBarrier(&[crate::host::transition(
                         full,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,

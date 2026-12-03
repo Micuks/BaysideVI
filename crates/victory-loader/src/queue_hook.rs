@@ -179,13 +179,14 @@ mod tests {
             let mut compared = HEAD.to_vec();
             compared.extend(&function[14..]);
             std::ptr::copy_nonoverlapping(compared.as_ptr(), image.add(at), compared.len());
-            assert_eq!(apply(image as usize, 0x10000, at, ours as usize), Patched::Done);
+            let hook = ours as *const () as usize;
+            assert_eq!(apply(image as usize, 0x10000, at, hook), Patched::Done);
             // The fake's own bytes from 12 on again (behind the jump).
             std::ptr::copy_nonoverlapping(function[12..].as_ptr(), image.add(at + 12), function.len() - 12);
             assert_eq!(run(5, 0x40), 0x45, "ours ran first, the function after with its arguments");
             assert_eq!(PHASE.load(SeqCst), 5);
             assert_eq!(CLOSURE.load(SeqCst), 0x40);
-            assert_eq!(apply(image as usize, 0x10000, at, ours as usize), Patched::Differs);
+            assert_eq!(apply(image as usize, 0x10000, at, hook), Patched::Differs);
             VirtualFree(image.cast(), 0, MEM_RELEASE);
         }
     }

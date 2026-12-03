@@ -35,6 +35,7 @@ pub(super) use cube::with_view_kinds;
 /// emitter's state.
 #[path = "valu.rs"]
 mod valu;
+mod amd;
 
 type Why = &'static str;
 
@@ -456,7 +457,7 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32), bool), V>,
+    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -8177,7 +8178,7 @@ impl<'a> Lower<'a> {
         let d = match table_bytes {
             Some(_) => None,
             None => {
-                let h = self.handle_for(site, &src, false, props, true)?;
+                let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
                 let i32t = self.s.t.i32;
                 let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                 let mip = if image.is_some() && !uav {
@@ -8889,33 +8890,9 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
-        self.handle_for(site, src, sampler, props, false)
-    }
-
-    /// [`Self::handle`]; `size`: for a size query, which gets a handle of its
-    /// own (see the caller).
-    fn handle_for(
-        &mut self,
-        site: Site,
-        src: &Source,
-        sampler: bool,
-        props: (u32, u32),
-        size: bool,
-    ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                // A size query's handle is a handle of its own, at the first
-                // lane's index (the same: it is uniform): AMD's D3D12
-                // compiler (amdxc64 32.0.32029.2010, RX 9060 XT) crashes
-                // making the pipeline when a buffer's `getDimensions` comes
-                // before a read of the same view it can see is the same.
-                // After the read, or at an index it cannot follow, it makes
-                // it; a second handle at the same index alone does not help.
-                // shortcut: not in a program with a waterfall loop, whose
-                // descriptor words the loop compares (those queries go once
-                // the loop is each lane's own access).
-                let own = size && self.x.res.waterfall.compares.is_empty();
-                let key = (self.cur, *load, *first, sampler, props, own);
+                let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
@@ -8924,14 +8901,6 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let index = if own {
-                    let i32t = self.s.t.i32;
-                    self.s.flags |= flags::WAVE_OPS;
-                    self.s
-                        .op(self.cur, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
-                } else {
-                    index
-                };
                 let h = self
                     .s
                     .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);

@@ -41,6 +41,7 @@ memchr = "2.8.3"
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
+mimalloc = { version = "0.1", default-features = false }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 # Immediate-mode UI for the in-game overlay and menu (MIT OR Apache-2.0, pure Rust;

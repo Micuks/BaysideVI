@@ -52,7 +52,10 @@ fn render(host: &Host, (width, height): (u32, u32), passes: &mut [Pass<'_>]) -> 
     let read = host.read_back_buffer(u64::from(pitch) * u64::from(height)).unwrap();
     let mut painters = Vec::new();
     // SAFETY: an open list, live resources.
-    unsafe { list.list.ClearRenderTargetView(host.rtv(Some(&target), None), &[0.0, 0.0, 0.0, 1.0], None) };
+    unsafe {
+        let views = host.target_views();
+        list.list.ClearRenderTargetView(views.rtv(0, Some(&target), None), &[0.0, 0.0, 0.0, 1.0], None);
+    };
     for (ctx, build) in passes.iter_mut() {
         let mut painter = Painter::new(&host.device).unwrap();
         let ppp = super::pixels_per_point(height, 1.0);

@@ -788,7 +788,8 @@ impl Panel {
         unsafe {
             l.ResourceBarrier(&[transition(back, held, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             if clear {
-                l.ClearRenderTargetView(host.rtv(Some(back), None), &[0.0; 4], None);
+                let views = host.target_views();
+                l.ClearRenderTargetView(views.rtv(0, Some(back), None), &[0.0; 4], None);
             }
         }
         if let Err(e) =

@@ -668,23 +668,21 @@ fn run_prep(prep: &SubmissionPrep) {
     // `fronts` to `result` (which allows `unfold` to proceed).
     let part0_fronts: Vec<&ListFront> = fronts.iter().filter(|f| f.part_index == 0).map(|f| &f.front).collect();
     let ask_ranges: Vec<(usize, usize)> = if !prep.behind_wait && crate::watch::once() && !part0_fronts.is_empty() {
-        // Gather per-copy spans across part 0's `whole` entries.
-        let mut by_copy: super::ByCopy<(usize, usize)> = super::ByCopy::default();
+        // Gather per-copy coalesced intervals across part 0's `whole` entries.
+        let mut by_copy: super::ByCopy<super::SpanSet> = super::ByCopy::default();
         for front in &part0_fronts {
             for (shadow, from, to) in &front.whole {
                 if shadow.asked_ahead() {
                     let key = Arc::as_ptr(shadow) as usize;
-                    by_copy
-                        .entry(key)
-                        .and_modify(|s| {
-                            s.0 = s.0.min(*from);
-                            s.1 = s.1.max(*to);
-                        })
-                        .or_insert((*from, *to));
+                    by_copy.entry(key).or_default().insert(*from, *to);
                 }
             }
         }
-        by_copy.into_values().collect()
+        let mut ranges = Vec::with_capacity(by_copy.len());
+        for ivs in by_copy.into_values() {
+            ranges.extend_from_slice(ivs.as_slice());
+        }
+        ranges
     } else {
         Vec::new()
     };

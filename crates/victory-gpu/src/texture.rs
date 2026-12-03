@@ -691,29 +691,43 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
-        return;
-    }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_ram());
-    // A list that recorded an upload or a check holds the staging until it
-    // is reset: one only the table holds is named by no list, recorded or
-    // running.
+    let mut gone: Vec<Arc<Staging>> = Vec::new();
     let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
+    {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else {
+            return;
+        };
+        if map.is_empty() {
+            return;
         }
-        keep
-    });
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_ram());
+        // A list that recorded an upload or a check holds the staging until it
+        // is reset: one only the table holds is named by no list, recorded or
+        // running.
+        let keys: Vec<usize> = map
+            .iter()
+            .filter(|(_, s)| {
+                Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for k in keys {
+            if let Some(s) = map.remove(&k) {
+                LET_GO[0].fetch_add(1, Relaxed);
+                LET_GO[1].fetch_add(s.bytes, Relaxed);
+                went += 1;
+                bytes += s.bytes;
+                gone.push(s);
+            }
+        }
+    }
+    // Each removed staging buffer has `Arc::strong_count == 1` (no recorded or
+    // in-flight list holds it) and has been idle for >= IDLE_FRAMES, so drop
+    // outside `STAGING.lock()` immediately rather than holding memory for 64
+    // extra submissions under memory pressure.
+    drop(gone);
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
@@ -1553,8 +1567,32 @@ impl Staging {
             // (`crate::soft::guard_for_upload`).
             crate::soft::guard_for_upload(start, start + size);
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        let hash_every = {
+            static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *EVERY.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_HASH_EVERY")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&n| n >= 1)
+                    .unwrap_or(8)
+            })
+        };
+        let is_pub = crate::watch::is_published(start, start + size);
+        if !alone && last.asked != 0 && crate::watch::nothing_new_quick(start, start + size, last.asked) == Some(true) {
+            if !crate::soft::involved(start, start + size) && !is_pub {
+                return 0;
+            }
+            let frame = crate::frame::current();
+            let turn = frame
+                .wrapping_add((start >> 16) as u64)
+                .is_multiple_of(hash_every);
+            let hot = last.hot_until == 0 || (hot_textures() && frame < last.hot_until);
+            if !turn && !hot {
+                return 0;
+            }
+        }
+        if !alone && !is_pub && let Some((now, changed)) = waited(1, || crate::watch::changed_since(start, start + size, last.asked, false)) {
+            if !changed {
                 return 0;
             }
             last.asked = now;
@@ -1594,15 +1632,14 @@ impl Staging {
         let mut blind = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, changed)) = waited(1, || crate::watch::changed_since(start, start + size, last.asked, true))
         {
-            const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = !changed;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {

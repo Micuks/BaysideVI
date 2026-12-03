@@ -697,7 +697,7 @@ mod tests {
             }
         };
         assert!(!base.is_null());
-        crate::shadow::register(resource, base as u64, len as u64);
+        crate::shadow::register(resource, base as u64, len as u64, false);
         let shadow = crate::shadow::find(base as u64, 64).expect("a copy");
         assert!(super::super::relay_exact() && super::super::relay_copy(), "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1");
         // SAFETY: `len` bytes just committed.
@@ -1550,7 +1550,7 @@ mod tests {
             (view.expect("memory below 4 GiB"), section as usize)
         };
         crate::inplace::tests::told_view(low, LOW, section);
-        crate::shadow::register(0x9751, low as u64, LOW as u64);
+        crate::shadow::register(0x9751, low as u64, LOW as u64, false);
         let heap = crate::shadow::find(low as u64, 64).expect("a copy");
         assert!(heap.in_place(), "set VICTORY_PORT_CONSTANTS=1");
         let (title, start, shadow) = title_of(0x9750, true, LEN);

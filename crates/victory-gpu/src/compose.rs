@@ -34,6 +34,43 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
+const SOURCE_RCAS: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+Texture2D<float4> scene : register(t0);
+Texture2D<float4> over : register(t1);
+SamplerState smooth_ : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target {
+    uint sw, sh;
+    scene.GetDimensions(sw, sh);
+    float2 px = 1.0 / max(float2(sw, sh), float2(1.0, 1.0));
+    float3 c = scene.SampleLevel(smooth_, v.uv, 0).rgb;
+    float3 n = scene.SampleLevel(smooth_, v.uv + float2(0, -px.y), 0).rgb;
+    float3 s_ = scene.SampleLevel(smooth_, v.uv + float2(0,  px.y), 0).rgb;
+    float3 w = scene.SampleLevel(smooth_, v.uv + float2(-px.x, 0), 0).rgb;
+    float3 e = scene.SampleLevel(smooth_, v.uv + float2( px.x, 0), 0).rgb;
+    float3 mn = min(c, min(min(n, s_), min(w, e)));
+    float3 mx = max(c, max(max(n, s_), max(w, e)));
+    float3 amp = saturate(min(mn, 1.0 - mx) * rcp(max(mx, 1e-4)));
+    float3 wt = -sqrt(amp) * 0.14;
+    float3 sharp = saturate((c + (n + s_ + w + e) * wt) * rcp(1.0 + 4.0 * wt));
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    return float4(saturate(o.rgb + sharp * (1 - saturate(o.a))), 1);
+}
+"#;
+
+fn rcas_on() -> bool {
+    std::env::var_os("VICTORY_COMPOSE_RCAS").is_some_and(|v| v == "1")
+}
+
 /// Whether a second presented plane is composed over the first
 /// (`VICTORY_PLANES`; on by default, `0` turns it off). It acts only when
 /// the title presents a second plane (the Series S profile does; Series X
@@ -55,13 +92,14 @@ unsafe impl Send for Composer {}
 unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+    let source = if rcas_on() { SOURCE_RCAS } else { SOURCE };
     let mut code: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; the out pointer is
     // ours.
     unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,
@@ -175,8 +213,11 @@ impl Composer {
                 host.device
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
-            let rtv = host.rtv(Some(back), None);
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            {
+                let views = host.target_views();
+                let rtv = views.rtv(0, Some(back), None);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            }
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
@@ -277,8 +318,9 @@ mod tests {
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let cmds = &list.list;
         unsafe {
-            cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
-            let overlay_rtv = host.rtv(Some(&overlay), None);
+            let views = host.target_views();
+            cmds.ClearRenderTargetView(views.rtv(0, Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
+            let overlay_rtv = views.rtv(0, Some(&overlay), None);
             let colors = [
                 [0.0, 0.0, 0.0, 0.0],
                 [0.0, 0.5, 0.0, 0.5],
@@ -293,6 +335,7 @@ mod tests {
                 };
                 cmds.ClearRenderTargetView(overlay_rtv, color, Some(&[rect]));
             }
+            drop(views);
             cmds.ResourceBarrier(&[
                 crate::host::transition(&base, target, read),
                 crate::host::transition(&overlay, target, read),

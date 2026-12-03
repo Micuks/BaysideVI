@@ -118,8 +118,8 @@ const MOST: usize = 12288;
 #[derive(Clone)]
 pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
-    /// (title heap, slot): it is made to show our buffer instead.
-    Slot(usize, u32),
+    /// (title heap, instance ID, slot): it is made to show our buffer instead.
+    Slot(usize, u64, u32),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
 }
@@ -643,8 +643,8 @@ struct Op {
 enum To {
     /// A host copy, and the title address.
     Copy(Arc<Shadow>, usize),
-    /// A descriptor slot (title heap, slot).
-    Slot(usize, u32),
+    /// A descriptor slot (title heap, instance ID, slot).
+    Slot(usize, u64, u32),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -893,7 +893,7 @@ impl Host {
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                    Some(FillTo::Slot(heap, id, index)) => To::Slot(heap, id, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
                 },
@@ -966,11 +966,11 @@ impl Host {
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
             for op in &ops {
-                if let To::Slot(heap, index) = &op.to
+                if let To::Slot(heap, id, index) = &op.to
                     && *index as usize / 4 % parts == part
                 {
                     // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    crate::descriptor::constant_slot(*heap, *id, *index, &own.between, gpu + op.at, op.len as u32);
                 }
             }
         });
@@ -1411,8 +1411,8 @@ mod tests {
             (unsafe { std::slice::from_raw_parts_mut(base, LEN) }, base as usize)
         };
         const HALF: usize = LEN / 2;
-        crate::shadow::register(0x1111, start as u64, HALF as u64);
-        crate::shadow::register(0x2222, (start + HALF) as u64, HALF as u64);
+        crate::shadow::register(0x1111, start as u64, HALF as u64, false);
+        crate::shadow::register(0x2222, (start + HALF) as u64, HALF as u64, false);
         let first = crate::shadow::find(start as u64, 64).unwrap();
         let (slow_from, slow_to) = (host.uav_buffer(64 << 20).unwrap(), host.uav_buffer(64 << 20).unwrap());
         let before = DONE[1].load(Ordering::Relaxed);

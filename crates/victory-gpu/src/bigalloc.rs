@@ -17,7 +17,11 @@
 //! alignment), which its release and its reallocation are given again; the
 //! switch is read once, at the first allocation, without allocating.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+#[cfg(windows)]
+use mimalloc::MiMalloc as BaseAlloc;
+#[cfg(not(windows))]
+use std::alloc::System as BaseAlloc;
 
 /// Blocks of this many bytes and more are asked of the system directly.
 pub(crate) const BIG: usize = 1 << 20;
@@ -187,7 +191,7 @@ pub(crate) unsafe fn alloc(layout: Layout, zeroed: bool) -> *mut u8 {
         return make(layout.size(), zeroed);
     }
     // SAFETY: the caller's contract, passed on.
-    unsafe { if zeroed { System.alloc_zeroed(layout) } else { System.alloc(layout) } }
+    unsafe { if zeroed { BaseAlloc.alloc_zeroed(layout) } else { BaseAlloc.alloc(layout) } }
 }
 
 /// [`GlobalAlloc::dealloc`].
@@ -200,7 +204,7 @@ pub(crate) unsafe fn dealloc(at: *mut u8, layout: Layout) {
         return;
     }
     // SAFETY: the caller's contract, passed on.
-    unsafe { System.dealloc(at, layout) }
+    unsafe { BaseAlloc.dealloc(at, layout) }
 }
 
 /// [`GlobalAlloc::realloc`].
@@ -213,7 +217,7 @@ pub(crate) unsafe fn realloc(at: *mut u8, layout: Layout, size: usize) -> *mut u
     };
     if !direct(&layout) && !direct(&new) {
         // SAFETY: the caller's contract, passed on.
-        return unsafe { System.realloc(at, layout, size) };
+        return unsafe { BaseAlloc.realloc(at, layout, size) };
     }
     // Made at its class's size: one of the same class fits as it is.
     if keeping() && direct(&layout) && direct(&new) && class(layout.size()) == class(size) {

@@ -476,8 +476,11 @@ impl Painter {
         // textures we hold.
         unsafe {
             let base = upload.buffer.GetGPUVirtualAddress();
-            let rtv = host.rtv(Some(target), None);
-            l.OMSetRenderTargets(1, Some(&rtv), false, None);
+            {
+                let views = host.target_views();
+                let rtv = views.rtv(0, Some(target), None);
+                l.OMSetRenderTargets(1, Some(&rtv), false, None);
+            }
             l.SetDescriptorHeaps(&[Some(self.heap.clone())]);
             l.SetGraphicsRootSignature(&self.root);
             l.SetPipelineState(&pso);
@@ -612,7 +615,10 @@ mod tests {
         let read = host.read_back_buffer(u64::from(pitch) * u64::from(height)).unwrap();
         // SAFETY: an open list, live resources.
         unsafe {
-            list.list.ClearRenderTargetView(host.rtv(Some(&target), None), &[0.0, 0.0, 1.0, 1.0], None);
+            {
+                let views = host.target_views();
+                list.list.ClearRenderTargetView(views.rtv(0, Some(&target), None), &[0.0, 0.0, 1.0, 1.0], None);
+            }
             painter.set_textures(host, &list, &output_textures);
             painter.paint(host, 0, &list, &target, format, (width, height), 1.0, &primitives).unwrap();
             list.list.ResourceBarrier(&[transition(

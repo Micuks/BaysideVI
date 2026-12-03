@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+mod antilag2;
+#[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;
@@ -50,6 +52,8 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
+pub mod dxr;
+#[cfg(windows)]
 pub mod external;
 pub mod fence;
 pub mod frame;
@@ -77,6 +81,8 @@ mod land;
 mod ledger;
 pub mod list;
 mod live;
+#[cfg(windows)]
+mod mirror;
 pub mod object;
 #[cfg(windows)]
 pub mod overlay;
@@ -187,4 +193,5 @@ pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
+    title_virtual_free, title_virtual_free_with,
 };

@@ -1129,6 +1129,35 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     Some((now, written))
 }
 
+/// Allocation-free counterpart to [`writes`] for callers that only need to
+/// know whether any page in `[start, end)` changed after `since`.
+pub(crate) fn changed_since(start: usize, end: usize, since: u64) -> Option<(u64, bool)> {
+    if !all(start, end) {
+        return None;
+    }
+    guard_elsewhere(start, end);
+    let now = crate::watch::next_asking();
+    if since == 0 {
+        return Some((now, true));
+    }
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let changed = stamps.range(first..last).any(|(_, &w)| w > since);
+    Some((now, changed))
+}
+
+/// Whether any soft-table page in `[start, end)` has a stamp strictly newer
+/// than `since`.
+pub(crate) fn any_stamp_after(start: usize, end: usize, since: u64) -> bool {
+    if since == 0 {
+        return true;
+    }
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    stamps
+        .range(start / PAGE..end.div_ceil(PAGE))
+        .any(|(_, &w)| w > since)
+}
+
 /// Before the guards are asked about `[start, end)`, part of which the
 /// table shows ([`merge`]): its other views are guarded ([`guard_elsewhere`]).
 pub(crate) fn before_merge(start: usize, end: usize) {

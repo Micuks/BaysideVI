@@ -112,16 +112,17 @@ pub(crate) fn tells() -> bool {
 /// let go first, with [`level`] on. (A heap a list still holds keeps its
 /// pages until the list is done: the title's call fails meanwhile, error
 /// 87.)
-pub(crate) fn title_memory_released(at: usize, end: impl FnOnce() -> usize) {
+pub(crate) fn title_memory_released(at: usize, end: impl FnOnce() -> usize) -> Option<crate::shadow::ReleasedInPlace> {
     if level() == 0 || STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
-        return;
+        return None;
     }
     let end = end();
     if end <= at {
-        return;
+        return None;
     }
-    let gone = crate::shadow::in_place_let_go(at as u64, (end - at) as u64);
+    let (gone, released) = crate::shadow::in_place_before_free(at as u64, (end - at) as u64);
     STATS[7].fetch_add(gone, Ordering::Relaxed);
+    Some(released)
 }
 
 /// The most title memory in place at once, in bytes
@@ -363,6 +364,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    crate::dxr::section_released(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -765,6 +767,23 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     runs
 }
 
+/// The parts of `[at, end)` shown through title views, in address order.
+/// Each callback gets the virtual range, section and its backing byte offset.
+pub(crate) fn view_spans(at: usize, end: usize, mut each: impl FnMut(usize, usize, usize, u64)) {
+    if at >= end {
+        return;
+    }
+    let v = views();
+    let start = v.views.range(..=at).next_back().map_or(at, |(&base, _)| base);
+    for (&base, &(bytes, section, offset)) in v.views.range(start..end) {
+        let from = at.max(base);
+        let to = end.min(base + bytes);
+        if from < to {
+            each(from, to, section, offset + (from - base) as u64);
+        }
+    }
+}
+
 /// How the views cover `[at, at + len)`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Cover {
@@ -964,7 +983,7 @@ impl Rig {
     }
 
     /// Records with `record`, runs it and waits (ten seconds at most).
-    fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
+    pub(crate) fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
         // SAFETY: our own list and queue, one run at a time.
         unsafe {
             self.allocator.Reset()?;

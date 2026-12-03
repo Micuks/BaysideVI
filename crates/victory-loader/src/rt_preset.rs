@@ -36,10 +36,32 @@
 //! All 256 bytes of Preset 1 are verified before patching so another build is
 //! left untouched.
 
+/// Image RVA of GI Preset 0 (`globalIlluminationQuality = 0`, Series S live).
+pub const PRESET0_AT: usize = 0x6b4d760;
 /// Image RVA of GI Preset 1 (`globalIlluminationQuality = 1`, Series X live).
 pub const PRESET1_AT: usize = 0x6b4d860;
 /// Size of one GI preset entry in bytes.
 pub const PRESET_LEN: usize = 256;
+
+/// Exact 256-byte stock Series S Preset 0 from `game_scarlett_master.exe` (1.0.2.1).
+pub const EXPECTED_PRESET0: [u8; PRESET_LEN] = [
+    0x20, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x40,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xcd, 0xcc, 0x4c, 0x3e, 0x9a, 0x99, 0x99, 0x3e, 0xcd, 0xcc, 0x4c, 0x3e, 0xcd, 0xcc, 0x4c, 0x3e,
+    0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x3f,
+    0x00, 0x00, 0x80, 0x3e, 0x00, 0x00, 0x40, 0x3f, 0x00, 0x00, 0x80, 0x3e, 0x00, 0x00, 0x80, 0x3e,
+    0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x3f,
+    0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x3f,
+    0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x3f,
+    0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
 /// Exact 256-byte stock Series X Preset 1 from `game_scarlett_master.exe` (1.0.2.1).
 pub const EXPECTED_PRESET1: [u8; PRESET_LEN] = [
@@ -66,6 +88,7 @@ pub const EXPECTED_PRESET1: [u8; PRESET_LEN] = [
 pub enum Preset {
     Balanced,
     Performance,
+    Minimal,
 }
 
 impl Preset {
@@ -73,19 +96,20 @@ impl Preset {
         match self {
             Preset::Balanced => "balanced",
             Preset::Performance => "performance",
+            Preset::Minimal => "minimal",
         }
     }
 
-    /// Builds the 256-byte patched Preset 1 buffer for this profile.
-    pub fn bytes(self) -> [u8; PRESET_LEN] {
-        let mut out = EXPECTED_PRESET1;
+    /// Builds the 256-byte patched preset buffer for this profile from `base`.
+    pub fn bytes_from(self, base: [u8; PRESET_LEN]) -> [u8; PRESET_LEN] {
+        let mut out = base;
         let put_u32 = |buf: &mut [u8; PRESET_LEN], off: usize, v: u32| {
             buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
         };
         let put_f32 = |buf: &mut [u8; PRESET_LEN], off: usize, v: f32| {
             buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
         };
-        // Both profiles halve screen probes per tile (+0x04: 4 -> 2) and GI budget (+0x40: 24 -> 12).
+        // Both Balanced & Performance halve screen probes per tile (+0x04: 4 -> 2) and GI budget (+0x40: 24 -> 12).
         put_u32(&mut out, 0x04, 2);
         put_u32(&mut out, 0x40, 12);
         match self {
@@ -98,15 +122,20 @@ impl Preset {
                     put_f32(&mut out, off, v);
                 }
                 for off in [0xdc, 0xe0, 0xe4] {
-                    put_f32(&mut out, off, 35.0);
+                    let cur = f32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+                    if cur > 35.0 {
+                        put_f32(&mut out, off, 35.0);
+                    }
                 }
             }
-            Preset::Performance => {
-                // Cut ScreenProbe rays to 35% (+0x08: 1.0 -> 0.35) and drop RT
-                // VBuffer / Reflection / Alpha targets from half-res (1) to quarter-res (2).
-                // Also apply tighter glossy cutoff [0.15, 0.25], P0 specular ramps,
-                // P0 extra-subpass flags off, and P0's smaller GI cache tier (5 -> 3).
-                put_f32(&mut out, 0x08, 0.35);
+            Preset::Performance | Preset::Minimal => {
+                // Cut ScreenProbe rays (+0x08) and drop RT VBuffer / Reflection / Alpha targets to quarter-res (2).
+                let rays = if self == Preset::Minimal { 0.20f32 } else { 0.35f32 };
+                if self == Preset::Minimal {
+                    put_u32(&mut out, 0x04, 1);
+                    put_u32(&mut out, 0x40, 6);
+                }
+                put_f32(&mut out, 0x08, rays);
                 for off in [0x20, 0x24, 0x28] {
                     put_u32(&mut out, off, 2);
                 }
@@ -130,13 +159,18 @@ impl Preset {
         }
         out
     }
+
+    pub fn bytes(self) -> [u8; PRESET_LEN] {
+        self.bytes_from(EXPECTED_PRESET1)
+    }
 }
 
-/// Parses `VICTORY_RT_PRESET` (`balanced` / `performance`; unset, `0`, `off`, `stock`: `None`).
+/// Parses `VICTORY_RT_PRESET` (`balanced` / `performance` / `minimal`; unset, `0`, `off`, `stock`: `None`).
 pub fn parse(set: Option<&str>) -> Option<Preset> {
     match set.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("balanced" | "1") => Some(Preset::Balanced),
         Some("performance" | "perf" | "2") => Some(Preset::Performance),
+        Some("minimal" | "min" | "3") => Some(Preset::Minimal),
         _ => None,
     }
 }
@@ -155,19 +189,76 @@ pub enum Patched {
     Failed(&'static str),
 }
 
-/// Checks `image` (`size` bytes at `base`) and patches Preset 1 at
-/// `base + PRESET1_AT` when all 256 stock bytes match [`EXPECTED_PRESET1`].
+/// Checks `image` (`size` bytes at `base`) and patches Preset 0 (Series S) and
+/// Preset 1 (Series X) when all 256 stock bytes match.
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
 #[cfg(windows)]
 pub unsafe fn apply(base: usize, size: usize, preset: Preset) -> Patched {
-    // SAFETY: caller's contract.
-    unsafe { apply_at(base, size, PRESET1_AT, preset) }
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+
+    // Validate both tables BEFORE calling VirtualProtect so a mismatch or
+    // bounds failure never leaves one preset half-patched.
+    for &(site_at, expected) in &[(PRESET0_AT, &EXPECTED_PRESET0), (PRESET1_AT, &EXPECTED_PRESET1)] {
+        if site_at.checked_add(PRESET_LEN).is_none_or(|end| end > size) {
+            return Patched::Failed("outside the image");
+        }
+        // SAFETY: caller's contract that `[base, base + size)` is mapped.
+        let current = unsafe { std::slice::from_raw_parts((base + site_at) as *const u8, PRESET_LEN) };
+        if current != expected.as_slice() {
+            return Patched::Differs;
+        }
+    }
+    // Both tables sit back-to-back on the same `.data` page: make the combined
+    // span writable once, write both tables, and check protection restoration.
+    let span_start = PRESET0_AT.min(PRESET1_AT);
+    let span_end = (PRESET0_AT + PRESET_LEN).max(PRESET1_AT + PRESET_LEN);
+    let span_len = span_end - span_start;
+    let p0_bytes = preset.bytes_from(EXPECTED_PRESET0);
+    let p1_bytes = preset.bytes_from(EXPECTED_PRESET1);
+    let mut old = 0;
+    // SAFETY: combined span validated within `[base, base + size)`.
+    let done = unsafe {
+        if VirtualProtect((base + span_start) as *const _, span_len, PAGE_READWRITE, &mut old) == 0 {
+            Patched::Failed("Windows would not make GI preset tables writable")
+        } else {
+            std::ptr::copy_nonoverlapping(p0_bytes.as_ptr(), (base + PRESET0_AT) as *mut u8, PRESET_LEN);
+            std::ptr::copy_nonoverlapping(p1_bytes.as_ptr(), (base + PRESET1_AT) as *mut u8, PRESET_LEN);
+            let mut unused = 0;
+            if VirtualProtect((base + span_start) as *const _, span_len, old, &mut unused) == 0 {
+                tracing::warn!("rt preset: failed to restore page protection after patching GI tables");
+            }
+            Patched::Done
+        }
+    };
+    match done {
+        Patched::Done => tracing::info!(
+            preset0 = format_args!("{:#x}", PRESET0_AT),
+            preset1 = format_args!("{:#x}", PRESET1_AT),
+            preset = preset.name(),
+            "rt preset: patched Series S and Series X GI tables (VICTORY_RT_PRESET)"
+        ),
+        Patched::Failed(why) => tracing::warn!(why, "rt preset: not patched"),
+        Patched::Differs => {}
+    }
+    done
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 unsafe fn apply_at(base: usize, size: usize, site_at: usize, preset: Preset) -> Patched {
+    unsafe { apply_at_expected(base, size, site_at, &EXPECTED_PRESET1, preset, "preset 1") }
+}
+
+#[cfg(all(windows, test))]
+unsafe fn apply_at_expected(
+    base: usize,
+    size: usize,
+    site_at: usize,
+    expected: &[u8; PRESET_LEN],
+    preset: Preset,
+    label: &str,
+) -> Patched {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
     let done = (|| {
@@ -177,10 +268,10 @@ unsafe fn apply_at(base: usize, size: usize, site_at: usize, preset: Preset) -> 
         let at = base + site_at;
         // SAFETY: inside the mapped image (checked above).
         let there = unsafe { std::slice::from_raw_parts(at as *const u8, PRESET_LEN) };
-        if there != EXPECTED_PRESET1 {
+        if there != expected {
             return Patched::Differs;
         }
-        let patched = preset.bytes();
+        let patched = preset.bytes_from(*expected);
         let mut old = 0;
         // SAFETY: the 256-byte preset in `.data`, made writable for this write
         // and restored before any title code runs.
@@ -198,14 +289,16 @@ unsafe fn apply_at(base: usize, size: usize, site_at: usize, preset: Preset) -> 
     match done {
         Patched::Done => tracing::info!(
             site = %offset,
+            label,
             preset = preset.name(),
-            "rt preset: patched GI preset 1 table (VICTORY_RT_PRESET)"
+            "rt preset: patched GI table (VICTORY_RT_PRESET)"
         ),
         Patched::Differs => tracing::warn!(
             site = %offset,
-            "rt preset: not patched, GI preset 1 bytes differ from expected (another build?)"
+            label,
+            "rt preset: not patched, GI preset bytes differ from expected"
         ),
-        Patched::Failed(why) => tracing::warn!(site = %offset, why, "rt preset: not patched"),
+        Patched::Failed(why) => tracing::warn!(site = %offset, label, why, "rt preset: not patched"),
     }
     done
 }

@@ -57,6 +57,11 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    /// Non-blocking readiness check. Returns `None` if knowing whether `ask`
+    /// is met requires settling in-flight GPU work via [`Work::met`].
+    fn met_now(ask: &Self::Ask) -> Option<bool> {
+        Some(Self::met(ask))
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -524,11 +529,49 @@ impl<W: Work> Lane<W> {
         let Some(&(first, ..)) = heads.first() else {
             return false;
         };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
-            Some(ask) => W::met(ask),
-            // A present comes behind everything given before it.
-            None => !shows || *number == first || !super::forces(),
-        });
+        // First pass: pick any runnable queue head without settling in-flight
+        // GPU work, so independent queues never stall behind an unresolved
+        // memory wait on another queue.
+        let mut deferred_unknown = false;
+        let ready = heads
+            .iter()
+            .find(|(number, _, ask, shows)| match ask {
+                Some(ask) => match W::met_now(ask) {
+                    Some(ready) => ready,
+                    None => {
+                        deferred_unknown = true;
+                        false
+                    }
+                },
+                // A present comes behind everything given before it.
+                None => !shows || *number == first || !super::forces(),
+            })
+            .or_else(|| {
+                if !deferred_unknown {
+                    return None;
+                }
+                let mut settled_any = false;
+                let picked = heads.iter().find(|(_, _, ask, _)| match ask {
+                    Some(ask) => match W::met_now(ask) {
+                        Some(ready) => ready,
+                        None => {
+                            settled_any = true;
+                            W::met(ask)
+                        }
+                    },
+                    None => false,
+                });
+                if picked.is_some() || !settled_any {
+                    return picked;
+                }
+                // A settle may have satisfied an earlier fence/value head that
+                // was skipped before the settle ran; rescan non-blockingly
+                // before ever falling through to the forced-present path.
+                heads.iter().find(|(number, _, ask, shows)| match ask {
+                    Some(ask) => W::met_now(ask) == Some(true),
+                    None => !shows || *number == first || !super::forces(),
+                })
+            });
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
@@ -783,6 +826,14 @@ impl Work for Job {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
+        }
+    }
+
+    fn met_now(ask: &Ask) -> Option<bool> {
+        match ask {
+            &Ask::Wait(fence, value) => Some(crate::fence::completed(fence as This) >= value),
+            Ask::Value(wait) => super::value_met_now(wait),
+            Ask::Lists(recordings) => Some(recordings.iter().all(|r| r.done())),
         }
     }
 

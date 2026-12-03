@@ -533,10 +533,23 @@ impl HostList {
 
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let size = uav_pool::bucket_size(len)?;
+        let buffer = uav_pool::take_uav(host, size, false)?;
         name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        self.deferred().between_uavs.push((buffer.clone(), size));
         Some(buffer)
+    }
+
+    /// Both scratch copy paths leave these buffers in COPY_SOURCE. Finish
+    /// them in COMMON before the recording can enter the fence retire queue.
+    pub(super) fn between_common(&self) {
+        let barriers: Vec<_> = self.deferred().between_uavs.iter().map(|(buffer, _)| {
+            transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)
+        }).collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live COPY_SOURCE buffers it owns.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
     }
 }
 

@@ -258,8 +258,9 @@ pub(crate) fn settle() {
             Some((own, _)) if part == Part::Lane => own,
             _ => &helpers,
         };
+        let at = if sets.is_empty() { null } else { sets.as_ptr() };
         // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
         // (A thread beside the frame keeps what it has.)
         if part != Part::Beside {
             // SAFETY: as above.
@@ -321,19 +322,32 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
-        return;
-    }
+    // All alike (or nothing known): no processors to ask for, but the thread
+    // is still told its priority (`lane_priority`).
     // SAFETY: our own thread; the handle stays open.
     let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
     if thread.is_null() {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
-    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part_of(what)));
-    settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    let part = part_of(what);
+    if fast.is_empty() {
+        // Homogeneous CPU: apply thread priority directly without calling
+        // `settle()`, which passes a null CPU set and would clear externally
+        // assigned CPU Sets.
+        if part != Part::Beside {
+            use windows_sys::Win32::System::Threading::SetThreadPriority;
+            // SAFETY: our own thread handle; priority value from `priority_of`.
+            unsafe { SetThreadPriority(thread as _, priority_of(part, lane_priority())) };
+        }
+        // SAFETY: close the handle we opened since we do not store it in `ASKED`.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(thread) };
+        tracing::info!(what, of, "the processors are all alike: the thread is told its priority only (VICTORY_LANE_PRIORITY)");
+    } else {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part));
+        settle();
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
 }
 
 /// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE=1`;

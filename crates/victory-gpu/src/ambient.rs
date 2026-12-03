@@ -2879,6 +2879,21 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
+/// The ambient estimate's cells, points and live intensity for mirrors.
+pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32)> {
+    let (share, constant) = match set() {
+        Set::Off => return None,
+        Set::Estimate(_) if KEPT.load(std::sync::atomic::Ordering::Relaxed) => (live::level(), 0.0),
+        Set::Estimate(_) => return None,
+        Set::Constant(_) => (0.0, live::level()),
+    };
+    if share <= 0.0 && constant <= 0.0 {
+        return None;
+    }
+    let pass = pass()?;
+    Some((&pass.cells, &pass.points, share, constant))
+}
+
 /// The probe's sums and the cells (with the slow mean), once the passes are
 /// made and the stand-in is on.
 pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
@@ -2894,7 +2909,7 @@ fn uav_barrier(list: &crate::host::rec::Rec) {
     unsafe { list.barriers(&[barrier]) };
 }
 
-fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
+pub(crate) fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
     if resources.is_empty() {
         return;
     }

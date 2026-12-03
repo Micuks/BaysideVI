@@ -92,7 +92,15 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
-        self.put(RESET, &[pipeline as u64]);
+        self.put_pipeline(RESET, pipeline);
+    }
+
+    fn put_pipeline(&mut self, op: u64, pipeline: This) {
+        if crate::mirror::pipeline_part(pipeline).is_some() {
+            self.put(op, &[pipeline.word(), crate::frame::current()]);
+        } else {
+            self.put(op, &[pipeline.word()]);
+        }
     }
 
     #[inline]
@@ -145,7 +153,17 @@ impl Front {
         };
         if schedule {
             recording.queued_at.store(micros_now(), Relaxed);
-            held(&READY).push_back(recording.clone());
+            let mut ready = held(&READY);
+            if urgent_on()
+                && (recording.submitted_at.load(Acquire) != 0
+                    || recording.waiting_for_back.load(Acquire))
+            {
+                held(&URGENT).push_back(recording.clone());
+                URGENT_LEN.fetch_add(1, Release);
+            } else {
+                ready.push_back(recording.clone());
+            }
+            drop(ready);
             WORK.notify_one();
         }
     }
@@ -170,6 +188,9 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 /// stands at the first of them; a list still being recorded can wait. (Kept
 /// under [`READY`]'s lock.)
 static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Number of submitted recordings waiting in [`URGENT`], checked lock-free at
+/// chunk boundaries so speculative lists yield immediately to urgent work.
+static URGENT_LEN: AtomicU64 = AtomicU64::new(0);
 
 fn urgent_on() -> bool {
     crate::toggled!("VICTORY_THIN_URGENT")
@@ -186,6 +207,7 @@ fn hurry(recording: &Arc<Recording>) {
         && let Some(r) = ready.remove(at)
     {
         held(&URGENT).push_back(r);
+        URGENT_LEN.fetch_add(1, Release);
         HURRIED.fetch_add(1, Relaxed);
     }
 }
@@ -365,6 +387,9 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
     /// When the title submitted it ([`micros_now`]; 0: not yet).
     submitted_at: AtomicU64,
+    /// A title thread is synchronously blocked in `for_external` waiting for
+    /// this recording's back list; treated as urgent at enqueue/yield points.
+    waiting_for_back: AtomicBool,
     /// When it last went among the recordings waiting for a thread
     /// ([`micros_now`]; 0: never), for [`QUEUED`].
     queued_at: AtomicU64,
@@ -438,6 +463,7 @@ impl Recording {
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             submitted_at: AtomicU64::new(0),
+            waiting_for_back: AtomicBool::new(false),
             queued_at: AtomicU64::new(0),
             busy: AtomicU64::new(0),
             calls: AtomicU64::new(0),
@@ -521,8 +547,11 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Translates what there is. Returns `true` if this speculative recording
+    /// yielded at a chunk boundary so the worker can service an urgent
+    /// submitted recording; `inner.scheduled` remains `true` and the caller
+    /// re-enqueues it.
+    fn run(&self) -> bool {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
@@ -531,7 +560,7 @@ impl Recording {
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
-                    return;
+                    return false;
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
@@ -574,6 +603,17 @@ impl Recording {
                     LATE[2].fetch_max(late, Relaxed);
                 }
                 crate::queue::line_moved();
+            } else if !inner.chunks.is_empty()
+                && !inner.waiting_for_back
+                && urgent_on()
+                && self.submitted_at.load(Acquire) == 0
+                && !self.abandoned.load(Acquire)
+                && URGENT_LEN.load(Acquire) > 0
+            {
+                // Yield at this chunk boundary: keep `inner.scheduled = true`
+                // so exclusive ownership of `inner.back` is preserved until
+                // the caller re-enqueues this recording.
+                return true;
             }
         }
     }
@@ -630,6 +670,7 @@ fn start() {
                     loop {
                         // Submitted ones first ([`URGENT`], under the same lock).
                         if let Some(r) = held(&URGENT).pop_front() {
+                            URGENT_LEN.fetch_sub(1, Release);
                             break r;
                         }
                         match ready.pop_front() {
@@ -650,8 +691,25 @@ fn start() {
                     }
                 };
                 recording.picked();
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
-                    crate::host::fail(format_args!("a thread that translates lists panicked"));
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())) {
+                    Ok(true) => {
+                        let mut ready = held(&READY);
+                        if urgent_on()
+                            && (recording.submitted_at.load(Acquire) != 0
+                                || recording.waiting_for_back.load(Acquire))
+                        {
+                            held(&URGENT).push_back(recording);
+                            URGENT_LEN.fetch_add(1, Release);
+                        } else {
+                            ready.push_back(recording);
+                        }
+                        drop(ready);
+                        WORK.notify_one();
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        crate::host::fail(format_args!("a thread that translates lists panicked"));
+                    }
                 }
             }
         };
@@ -677,7 +735,7 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             if let Some(r) = &recording
                 && !r.done()
             {
-                r.submitted_at.store(micros_now(), Relaxed);
+                r.submitted_at.store(micros_now(), Release);
                 hurry(r);
             }
             recording
@@ -771,8 +829,15 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     let mut inner = held(&recording.inner);
     if inner.scheduled {
         inner.waiting_for_back = true;
+        recording.waiting_for_back.store(true, Release);
+        drop(inner);
+        // Promote out of `READY` so a title thread synchronously blocked on
+        // `for_external` does not sit behind speculative lists.
+        hurry(recording);
+        inner = held(&recording.inner);
         inner = recording.moved.wait_while(inner, |i| i.scheduled).unwrap_or_else(|e| e.into_inner());
         inner.waiting_for_back = false;
+        recording.waiting_for_back.store(false, Release);
     }
     (inner.back != 0).then_some(inner.back as This)
 }
@@ -839,7 +904,6 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -880,6 +944,7 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const SET_PIPELINE: u64 = after(17);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -919,6 +984,11 @@ extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
 }
+
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    front(this).put_pipeline(SET_PIPELINE, pipeline);
+}
+
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
@@ -1128,10 +1198,18 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+            RESET | SET_PIPELINE => {
+                let pipeline = w[0] as This;
+                if op == RESET {
+                    // (Only whether there is an allocator is looked at.)
+                    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                    super::reset(list, allocator, pipeline);
+                } else {
+                    super::set_pipeline(list, pipeline);
+                }
+                if let Some(&frame) = w.get(1) {
+                    super::with_state(list, |_, state| state.set_mirror_frame(frame));
+                }
             }
             CLOSE => {
                 super::close(list);

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::{VIEW_TAG, View, view_at};
+use super::{VIEW_TAG, View, slots::DynamicSlots, view_at};
 use crate::host::host;
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -107,7 +107,7 @@ struct Made {
 impl Made {
     const LOCKS: u32 = 14;
     /// Locks on lines of their own, at most (fewer for a heap of fewer slots).
-    const PADDED: u32 = 12;
+    const PADDED: u32 = 14;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
@@ -149,7 +149,12 @@ impl Made {
     }
 }
 
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(crate) struct HostHeap {
+    /// Instance that owns the dynamic slots, even if the title heap's
+    /// address is reused by a later heap.
+    id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     /// Slots the texture pass beside the lists left to them
@@ -205,7 +210,7 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, per lane (the
     /// threads that translate lists each have their own, [`lane`]; every
     /// other thread the first), and which are taken (by lists not yet reset).
-    next: Mutex<([u32; LANES], Vec<bool>)>,
+    next: Mutex<([u32; LANES], DynamicSlots)>,
     /// Per chunk of [`CHUNK`] dynamic slots a translating thread took whole
     /// ([`HostHeap::dynamic_chunked`]): the slots it handed out and not got
     /// back, plus one while the thread still takes from it; 0: the chunk is
@@ -218,16 +223,6 @@ pub(crate) struct HostHeap {
     /// had taken them all, every later table of the frame searched every
     /// slot before it was refused.
     free: std::sync::atomic::AtomicU32,
-    /// The shortest table that found no run of free slots since slots were
-    /// last given back (changed under `next`'s lock; `u32::MAX`: none).
-    /// Until something is given back the free runs only shrink, so a table
-    /// of that length or longer is refused without the search. Enough
-    /// slots were free, but in pieces, and every such table walked the
-    /// whole ring before it was refused: 0.33 ms each with 131,072 slots,
-    /// 1.0 s of the recording threads in a frame that refused 3,143 (run
-    /// 45), under the lock all of them need. (A free run that lies across
-    /// the place the search starts from is seen by neither.)
-    too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -2509,7 +2504,7 @@ pub(crate) struct TextureShards {
 
 impl TextureShards {
     /// Shards when sharded: lines of their own, 16 of them.
-    const BITS: u32 = 4;
+    const BITS: u32 = 6;
 
     fn new(queued: &std::sync::Arc<Queued>) -> TextureShards {
         Self::with_bits(queued, if crate::toggled!("VICTORY_TEXTURE_SHARDS") { Self::BITS } else { 0 })
@@ -2744,7 +2739,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.is_taken(index - host.count);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -3062,6 +3057,7 @@ impl HostHeap {
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let h = HostHeap {
+            id: NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             handed: Mutex::default(),
@@ -3083,11 +3079,10 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
-            next: Mutex::new(([u32::MAX; LANES], vec![false; extra as usize])),
+            next: Mutex::new(([u32::MAX; LANES], DynamicSlots::new(extra))),
             chunk_out: (0..extra.div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             lane_chunks: (0..LANES).map(|_| LaneChunk(Mutex::new((u32::MAX, 0)))).collect(),
             free: std::sync::atomic::AtomicU32::new(extra),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             sizes: (0..if sampler { 0 } else { extra }).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             buffers: Slots::new(count as usize),
@@ -3260,19 +3255,17 @@ impl HostHeap {
             return None;
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (cursors, taken) = &mut *guard;
+        let (cursors, slots) = &mut *guard;
         if cursors[lane] == u32::MAX {
             cursors[lane] = (u64::from(self.dynamic) * lane as u64 / LANES as u64) as u32;
         }
         let start = cursors[lane] / CHUNK;
         for step in 0..whole.min(64) {
             let c = (start + step) % whole;
-            let range = (c * CHUNK) as usize..((c + 1) * CHUNK) as usize;
-            if taken[range.clone()].iter().any(|t| *t) {
+            if !slots.take_exact(c * CHUNK, CHUNK) {
                 continue;
             }
-            taken[range].fill(true);
-            self.free.fetch_sub(CHUNK, Relaxed);
+            self.free.store(slots.free(), Relaxed);
             cursors[lane] = ((c + 1) % whole) * CHUNK;
             return Some(c);
         }
@@ -3290,13 +3283,8 @@ impl HostHeap {
             return;
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let range = (c * CHUNK) as usize..((c + 1) * CHUNK) as usize;
-        if let Some(slots) = guard.1.get_mut(range) {
-            let given = slots.iter().filter(|t| **t).count() as u32;
-            slots.fill(false);
-            self.free.fetch_add(given, Relaxed);
-            self.too_long.store(u32::MAX, Relaxed);
-        }
+        guard.1.release(c * CHUNK, CHUNK);
+        self.free.store(guard.1.free(), Relaxed);
     }
 
     /// `n` consecutive free dynamic slots (view heaps only), taken until
@@ -3320,40 +3308,13 @@ impl HostHeap {
             return Some(first);
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (cursors, taken) = &mut *guard;
+        let (cursors, slots) = &mut *guard;
         // A lane starts its own part of the slots (the first at 0).
         if cursors[lane] == u32::MAX {
             cursors[lane] = (u64::from(self.dynamic) * lane as u64 / LANES as u64) as u32;
         }
-        let next = &mut cursors[lane];
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
-        let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
-            }
+        let Some(first) = slots.alloc_from(n, &mut cursors[lane]) else {
+            drop(guard);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
@@ -3364,12 +3325,11 @@ impl HostHeap {
             }
             return None;
         };
+        self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+        drop(guard);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        Some(self.count + first)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -4931,28 +4891,41 @@ impl HostHeap {
         stale
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.count) else {
-            return;
-        };
-        if let Some(out) = self.chunk_out.get((at / CHUNK) as usize)
-            && out.load(std::sync::atomic::Ordering::Acquire) > 0
-        {
-            self.chunk_let_go(at / CHUNK, n);
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Gives back a batch of dynamic ranges after their recording is done,
+    /// if the ranges belong to this heap instance.
+    /// Chunks stay reserved until the lane and every range have been returned.
+    pub(super) fn release_batch(&self, id: u64, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel, Relaxed};
+        if id != self.id {
             return;
         }
+        let mut ready = ranges.into_iter().filter_map(|(first, n)| {
+            if n == 0 {
+                return None;
+            }
+            let at = first.checked_sub(self.count)?;
+            let chunk = at / CHUNK;
+            if let Some(out) = self.chunk_out.get(chunk as usize)
+                && out.load(Acquire) > 0
+            {
+                return (out.fetch_sub(n, AcqRel) == n).then(|| (chunk * CHUNK, CHUNK));
+            }
+            Some((at, n))
+        });
+        // A batch returning only parts of live chunks needs no allocator lock.
+        let Some(first) = ready.next() else { return };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
+        guard.1.release_batch(std::iter::once(first).chain(ready));
+        self.free.store(guard.1.free(), Relaxed);
+    }
+
+    #[cfg(test)]
+    fn release(&self, first: u32, n: u32) {
+        self.release_batch(self.id, [(first, n)]);
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -5314,6 +5287,22 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
+        self.keep(index, None);
+    }
+
+    /// Makes a mirror colour view in a slot owned by the recording.
+    pub(crate) fn mirror_srv(
+        &self,
+        device: &ID3D12Device,
+        index: u32,
+        texture: &ID3D12Resource,
+        desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    ) {
+        // SAFETY: a live texture and a reserved descriptor slot.
+        unsafe { device.CreateShaderResourceView(texture, Some(desc), self.at(index)) };
+        self.put(index);
+        self.clear_twin(index);
+        self.size_is(index, 0);
         self.keep(index, None);
     }
 
@@ -9008,7 +8997,7 @@ mod tests {
         desc[4] = 1; // FirstElement, at byte offset 456 in the copy
         desc[6] = 3; // NumElements
         let key = start as usize;
-        crate::shadow::register(key, start, 4 * 456);
+        crate::shadow::register(key, start, 4 * 456, false);
         let made = make(&v, at);
         let refreshed = buffer_copy(&v);
         crate::shadow::unregister(key, start);
@@ -9653,6 +9642,80 @@ mod tests {
     }
 
     #[test]
+    fn deferred_ranges_cannot_clear_or_release_slots_of_a_replacement_heap() {
+        use crate::descriptor::{self, DynamicRange, HeapDesc, Placement};
+        use crate::object::{S_OK, This};
+        use std::sync::{Arc, atomic::Ordering::Relaxed};
+
+        struct TitleHeap(This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                descriptor::release(self.0);
+            }
+        }
+
+        for bitmap in [false, true] {
+            let old_id = NEXT_HEAP_ID.fetch_add(1, Relaxed);
+            let Some(mut host) = HostHeap::new(false, 4) else {
+                eprintln!("no host descriptor heap; skipped");
+                return;
+            };
+            host.next.get_mut().unwrap().1 = DynamicSlots::with_bitmap(host.dynamic, bitmap);
+            let mut title = std::ptr::null();
+            let desc = HeapDesc { kind: 0, count: 4, flags: 1, nodes: 1 };
+            assert_eq!(descriptor::tests::create(desc, Placement { address: 0, size: 0 }, &mut title), S_OK);
+            let title = TitleHeap(title);
+            let heap = descriptor::heap(title.0);
+            assert!(heap.host.set(Some(Arc::new(host))).is_ok());
+            let host = heap.shared_host().unwrap();
+
+            let plain = host.dynamic(2).unwrap();
+            let chunk = host.dynamic_chunked(1, 2).unwrap();
+            let out = &host.chunk_out[((chunk - host.count) / CHUNK) as usize];
+            let free = host.free.load(Relaxed);
+            assert_eq!(out.load(Relaxed), 3);
+
+            // Model ABA with one live and two stale ranges at the same
+            // registered address. Only the first plain slot may be cleared.
+            let address = title.0 as usize;
+            let valid = DynamicRange::new(address, &host, plain, 1);
+            let kept = DynamicRange::new(address, &host, plain + 1, 1);
+            let kept_chunk = DynamicRange::new(address, &host, chunk, 2);
+            let stale = DynamicRange { id: old_id, ..kept };
+            let stale_chunk = DynamicRange { id: old_id, ..kept_chunk };
+            for slot in [plain, plain + 1, chunk] {
+                host.size_is(slot, 64);
+                if let Some(twin) = host.twins.get(slot as usize) {
+                    twin.store(true, Relaxed);
+                }
+            }
+            descriptor::null_dynamic_batch(vec![valid, stale, stale_chunk]);
+            for (slot, cleared) in [(plain, true), (plain + 1, false), (chunk, false)] {
+                if host.strides.is_some() && table_sizes() {
+                    assert_eq!(host.sizes[(slot - host.count) as usize].load(Relaxed), if cleared { 0 } else { 64 });
+                }
+                if let Some(twin) = host.twins.get(slot as usize) {
+                    assert_eq!(twin.load(Relaxed), !cleared);
+                }
+            }
+            descriptor::release_dynamic_batch(&[stale, valid, stale_chunk]);
+            assert_eq!(host.free.load(Relaxed), free + 1);
+            assert_eq!(out.load(Relaxed), 3);
+
+            // Cleanup through the registry stops after destruction. A
+            // recording's lease can still clear and release its own slots.
+            drop(title);
+            descriptor::release_dynamic_batch(&[kept, kept_chunk]);
+            assert_eq!(host.free.load(Relaxed), free + 1);
+            assert_eq!(out.load(Relaxed), 3);
+            kept.null_and_release(&host);
+            kept_chunk.null_and_release(&host);
+            assert_eq!(host.free.load(Relaxed), free + 2);
+            assert_eq!(out.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
     fn dynamic_search_can_find_a_run_across_the_cursor() {
         let Some(heap) = HostHeap::new(false, 4) else {
             eprintln!("no host descriptor heap; skipped");
@@ -9707,7 +9770,7 @@ pub(crate) fn list_holds() -> bool {
 }
 
 /// `resource` held by `held`, a reference taken the first time.
-fn hold(held: &mut Held, resource: Option<&ID3D12Resource>) {
+pub(crate) fn hold(held: &mut Held, resource: Option<&ID3D12Resource>) {
     if let Some(r) = resource {
         held.entry(windows::core::Interface::as_raw(r) as usize).or_insert_with(|| r.clone());
     }
@@ -9750,13 +9813,16 @@ fn nulls() -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, u32)> {
 }
 
 impl HostHeap {
-    /// Slots `first..first + n` and their raw twins are null views (a
-    /// list's, before they are given back: [`Held`]).
-    pub(crate) fn null_range(&self, first: u32, n: u32) {
-        if self.sampler {
+    /// Makes a list's dynamic slots and their raw twins null before they
+    /// are given back, if they belong to this heap instance ([`Held`]).
+    pub(super) fn null_range(&self, id: u64, first: u32, n: u32) {
+        if id != self.id || self.sampler || n == 0 || first < self.count {
             return;
         }
-        for index in first..first + n {
+        let Some(end) = first.checked_add(n).filter(|&end| end <= self.count + self.dynamic) else {
+            return;
+        };
+        for index in first..end {
             self.size_is(index, 0);
         }
         let (Some(host), Some((nulls, most))) = (host(), nulls()) else {
@@ -9776,7 +9842,7 @@ impl HostHeap {
             }
         };
         copy(first, n);
-        let end = (first + n).min(self.twins.len() as u32);
+        let end = end.min(self.twins.len() as u32);
         if first < end {
             let mut twin_min = u32::MAX;
             let mut twin_max = 0u32;
@@ -10352,7 +10418,7 @@ mod template_tests {
             heap.make_null(first);
             assert_eq!(read(0), 0);
             heap.size_is(first + 3, 8);
-            heap.null_range(first, 4);
+            heap.null_range(heap.id(), first, 4);
             assert_eq!(sizes(), [0; 4]);
             assert_eq!([read(0), read(1), read(2), read(3)], [0; 4]);
             // The title's own slots are not entered here.
