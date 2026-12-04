@@ -17,6 +17,7 @@ On Windows, tracking which guest pages changed on the CPU before the GPU reads t
 - `victory-shader` marks immutable `SLOT_MEMORY` page directory loads pure so `opt.rs` reuses them across stores and fault-note branches (adapted from `VIctory-xmem` PR #166, bumping translator version to 13).
 - `queue.rs` and `queue/behind.rs` use a two-pass non-blocking `ValueWait` with chunk-boundary preemption instead of holding up submissions.
 - `texture.rs` shards the texture table 64 ways (`BITS = 6`, `PADDED = 14`) to cut contention across recording threads, and `descriptor/` caches descriptor layouts lazily.
+- `host/place.rs`, `memory.rs`, `host.rs`, and `list.rs` add opt-in `VICTORY_BVH_SIZE_COPY=1` (adapted from `VIctory-9070XT` / `VIctory-NVIDIA` `1788f11`, redesigned with command-point GPU readback captures, arena page leases, and physical-alias tracking) so compacted BVH sizes written by address reach copy destinations after the builder runs instead of reading stale submission-time bytes.
 - `apps/victory/src/run.rs` holds a Windows `SetThreadExecutionState` guard while `--execute` runs so idle sleep does not interrupt gameplay or long benchmark traces, restoring the previous thread state on exit.
 - The workspace allocator switches to `mimalloc` on Windows (`Cargo.toml`).
 
@@ -45,16 +46,20 @@ Five modules from ScarlettPort v0.6.0 are ported here, with extra fixes for D3D1
 
 All hardware numbers below come from one machine: Ryzen 7 9700X, 32 GB DDR5-6000, Radeon RX 9070 XT (16 GB), Windows 11, NVMe SSD, Zen 5 native release build (`RUSTFLAGS="-C target-cpu=native"`, translator v13), same indoor safehouse save (~6,000 draws/frame), captured with PresentMon 2.6.0 after warming the 4,987 drawn pipelines (`victory warm --used`: 4,987 built in 338 s, 0 missing pipelines, 0 compiler crashes).
 
-| Mode | Render and output | FG | RT | Duration | Avg FPS | 1% Low | Present p50 / p99 | DisplayLatency p50 |
+| Mode | Render and output | FG | RT | Duration | Avg FPS | 1% Low | Present / DisplayChange p50, p99 | DisplayLatency p50 |
 |---|---|---|---|---|---|---|---|---|
-| PortWatch standard (`pw_nort`) | 2560x1440 -> 3840x2160 (FSR 4.1.2 Quality) | Off | Off (`constant:0.35`) | 60 s (1,868 frames) | 31.18 | 20.55 | 31.36 ms / 48.66 ms | 18.26 ms |
-| PortWatch RT (`pw_rt`) | 2560x1440 -> 3840x2160 (FSR 4.1.2 Quality) | Off | On (`performance`, `BVH_SIZE_ANSWER=1`) | 60 s (856 frames) | 14.32 | 7.66 | 87.18 ms / 130.53 ms | 44.97 ms |
-| Daily 1440p (`no_rt`) | 1971x1108 -> 2560x1440 (FSR 4.1.2 Ultra) | FSR 4.0.2 FG | Off (`constant:0.35`) | 30 s (1,804 frames) | 60.30 | 15.63 | 12.15 ms / 63.97 ms (DisplayChange p50 16.21 ms) | 16.05 ms |
-| Daily 1440p RT (`rt`) | 1971x1108 -> 2560x1440 (FSR 4.1.2 Ultra) | FSR 4.0.2 FG | On (`performance`, `BVH_SIZE_ANSWER=1`) | 30 s (1,263 frames) | 42.21 | 16.05 | 2.25 ms / 62.32 ms (DisplayChange p50 23.33 ms) | 19.25 ms |
+| PortWatch standard (`pw_nort`) | 2560x1440 -> 3840x2160 (FSR 4.1.2 Quality) | Off | Off (`constant:0.35`) | 60 s (1,868 frames) | 31.18 | 20.55 (MBD 21.53) | Present 31.36 / 48.66 ms | 18.26 ms |
+| PortWatch RT (`pw_rt`) | 2560x1440 -> 3840x2160 (FSR 4.1.2 Quality) | Off | On (`performance`, `BVH_SIZE_COPY=1`, `BVH_SIZE_ANSWER=0`) | 60 s (1,098 frames) | 18.34 | 15.03 (MBD 14.73) | Present 53.94 / 66.53 ms | 5.92 ms |
+| Daily 1440p (`no_rt`) | 1971x1108 -> 2560x1440 (FSR 4.1.2 Ultra) | FSR 4.0.2 FG | Off (`constant:0.35`) | 30 s (1,866 frames) | 62.29 | MBD 24.27 (MBP 16.81) | DisplayChange 15.88 / 41.20 ms | 15.32 ms |
+| Daily 1440p RT (`rt`) | 1971x1108 -> 2560x1440 (FSR 4.1.2 Ultra) | FSR 4.0.2 FG | On (`performance`, `BVH_SIZE_COPY=1`, `BVH_SIZE_ANSWER=0`) | 30 s (1,290 frames) | 43.14 | MBD 33.68 (MBP 18.50) | DisplayChange 22.94 / 29.69 ms | 15.45 ms |
+
+Notes on the table:
+- With FSR 4 Frame Generation enabled (`no_rt` and `rt`), real and generated frames call `Present()` in tight pairs (0.3-1 ms apart) before frame pacing spaces them out on the display, so `MsBetweenDisplayChange` (MBD) reflects the actual displayed 1% Low while `MsBetweenPresents` (MBP) reflects the underlying uninterpolated slow frames.
+- On 4K RT (`pw_rt`), enabling `VICTORY_BVH_SIZE_COPY=1` with `VICTORY_BVH_SIZE_ANSWER=0` raised 60 s average FPS from 14.32 to 18.34 (+28%), raised 1% Low from 7.66 to 15.03 (+96%), cut DisplayLatency p50 from 44.97 ms to 5.92 ms, and cut by-address page faults from 2,048 to 758 with 0 dropped draws. On 8-core Zen 5, lowering `VICTORY_THIN_THREADS` from 12 to 6 raised Daily 1440p MBD 1% Low from 21.20 to 24.27 FPS (no-RT) and from 24.17 to 33.68 FPS (RT).
 
 Additional checks on the same build:
-- Windows MSVC `cargo check --workspace --tests` (default and `--all-features`) passes with 0 warnings and 0 errors.
-- Unit suites pass on Windows MSVC (`victory-shader` AMD/waterfall/CSE 36/36, `victory-loader` resolution 9/9, `victory-hle` 7/7, `victory-gpu` 40/40 in default and `--all-features`, `victory` 41/41 including `KeepAwake`).
+- Windows MSVC `RUSTFLAGS=-D warnings cargo check --workspace --tests --locked` (default and `--all-features`) passes with 0 warnings and 0 errors.
+- Unit suites pass on Windows MSVC (`victory-shader` AMD/waterfall/CSE 36/36, `victory-loader` resolution 9/9, `victory-hle` 239/239, `victory-gpu` 96/96 targeted copy/DXR/memory/shadow tests in default and `--all-features`, `victory` 41/41 including `KeepAwake`).
 - Device-local scratch UAV pool hit rate reached 99.8% (`1976` hits / `4` misses) during the 60 s `pw_nort` run.
 - Pause map reticle stays centered at `(0.50, 0.50)` at 1440p output.
 - With RT on (`VICTORY_BVH_BUILDER=1`), indoor bounce lighting, glass terrarium transparency, and the in-game phone screen all render cleanly with 0 dropped draws (`dropped 0 without a host`). With RT off, `VICTORY_AMBIENT=constant:0.35` avoids an indoor auto-exposure collapse seen with the dynamic `0.8` estimate in the safehouse living room, though the phone screen stays washed out by the sky reflection fallback when rays are disabled.
@@ -123,13 +128,13 @@ set VICTORY_MIRROR_AMBIENT=1
 set VICTORY_INPLACE=2
 set VICTORY_INPLACE_MB=1536
 set VICTORY_THIN=1
-set VICTORY_THIN_THREADS=12
+set VICTORY_THIN_THREADS=6
 target\release\victory.exe run "<path-to-game-dir>\game_scarlett_master.exe" --execute --console series-x
 ```
 
 ### Ray tracing enabled (RT on)
 
-When `VICTORY_BVH_BUILDER=1` is set, `VICTORY_MIRROR_AMBIENT` drops to `0.0` automatically. Leave `VICTORY_AMBIENT` unset so the title's own ray-traced indirect lighting runs. If you want `VICTORY_BVH_SIZE_ANSWER=1` active on private postbuild buffers, set `VICTORY_INPLACE=0` (with `VICTORY_INPLACE=2` and `VICTORY_PORT_CONSTANTS=1` both enabled, the guard automatically steps aside because GPU writes land directly in title memory):
+When `VICTORY_BVH_BUILDER=1` is set, `VICTORY_MIRROR_AMBIENT` drops to `0.0` automatically. Leave `VICTORY_AMBIENT` unset so the title's own ray-traced indirect lighting runs. For best 4K/1440p RT throughput and clean indoor glass transparency on RX 9070 XT, enable `VICTORY_BVH_SIZE_COPY=1` with `VICTORY_BVH_SIZE_ANSWER=0` (combining both at once turned indoor terrarium glass opaque in testing):
 
 ```cmd
 set VICTORY_OUTPUT=2560x1440
@@ -138,9 +143,12 @@ set VICTORY_FSR_VERSION=4
 set VICTORY_FSR_FRAMEGEN=1
 set VICTORY_ANTILAG2=1
 set VICTORY_BVH_BUILDER=1
-set VICTORY_BVH_SIZE_ANSWER=1
+set VICTORY_BVH_SIZE_COPY=1
+set VICTORY_BVH_SIZE_ANSWER=0
 set VICTORY_RT_PRESET=performance
 set VICTORY_INPLACE=0
+set VICTORY_THIN=1
+set VICTORY_THIN_THREADS=6
 target\release\victory.exe run "<path-to-game-dir>\game_scarlett_master.exe" --execute --console series-x
 ```
 
@@ -157,6 +165,7 @@ target\release\victory.exe run "<path-to-game-dir>\game_scarlett_master.exe" --e
 - Upstream architecture and D3D12 runtime: [Marvisak/VIctory](https://github.com/Marvisak/VIctory) and [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)
 - Ported modules adapted from ScarlettPort v0.6.0 (`amd.rs`, `dxr.rs`, `mirror.rs`, `uav_pool.rs`, `slots.rs`)
 - `SLOT_MEMORY` pure CSE and watchless texture recheck backoff adapted from [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (PRs #166 and #163)
+- `VICTORY_BVH_SIZE_COPY` concept adapted from [vi-rdna4/VIctory-9070XT](https://github.com/vi-rdna4/VIctory-9070XT) and [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (`1788f11`)
 - AMD `amdxc64` buffer size-query workaround originally from DexNom/VIctory PR 62 (MrToucann, IxMxAMAR)
 - Redistributable FidelityFX SDK 2.4.0 binaries under `bin/fidelityfx-2.4.0/` are MIT-licensed by AMD
 
