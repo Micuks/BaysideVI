@@ -4,7 +4,7 @@ Windows Direct3D 12 compatibility layer for running an Xbox Series title from us
 
 > Source code only. No game files, executables, shaders, keys, or assets are hosted or linked here. Supply your own lawfully obtained files at runtime. This project is independent and not affiliated with Rockstar Games, Take-Two Interactive, or Microsoft.
 
-The fork is developed and profiled on Windows 11 with a Ryzen 7 9800X3D, 64 GB of RAM, and a Radeon RX 9070 XT (16 GB). It focuses on cutting CPU frame-prep time and display latency on Windows D3D12, fixing the off-center 1440p pause map reticle, and bringing in five AMD and ray-tracing fixes from ScarlettPort v0.6.0.
+The fork is developed and profiled on Windows 11 with a Ryzen 7 9700X, 32 GB DDR5-6000, and a Radeon RX 9070 XT (16 GB). It focuses on cutting CPU frame-prep time and display latency on Windows D3D12, fixing the off-center 1440p pause map reticle, and bringing in five AMD and ray-tracing fixes from ScarlettPort v0.6.0.
 
 ## What changed here
 
@@ -43,7 +43,7 @@ Five modules from ScarlettPort v0.6.0 are ported here, with extra fixes for D3D1
 
 ## Measured numbers
 
-All hardware numbers below come from one machine: Ryzen 7 9800X3D, 64 GB DDR5, Radeon RX 9070 XT (16 GB), Windows 11, NVMe SSD, Zen 5 native release build (`RUSTFLAGS="-C target-cpu=native"`, translator v13), same indoor safehouse save (~6,000 draws/frame), captured with PresentMon 2.6.0 after warming the 4,987 drawn pipelines (`victory warm --used`: 4,987 built in 338 s, 0 missing pipelines, 0 compiler crashes).
+All hardware numbers below come from one machine: Ryzen 7 9700X, 32 GB DDR5-6000, Radeon RX 9070 XT (16 GB), Windows 11, NVMe SSD, Zen 5 native release build (`RUSTFLAGS="-C target-cpu=native"`, translator v13), same indoor safehouse save (~6,000 draws/frame), captured with PresentMon 2.6.0 after warming the 4,987 drawn pipelines (`victory warm --used`: 4,987 built in 338 s, 0 missing pipelines, 0 compiler crashes).
 
 | Mode | Render and output | FG | RT | Duration | Avg FPS | 1% Low | Present p50 / p99 | DisplayLatency p50 |
 |---|---|---|---|---|---|---|---|---|
@@ -146,7 +146,7 @@ target\release\victory.exe run "<path-to-game-dir>\game_scarlett_master.exe" --e
 
 ## Known limits
 
-- Tested only on AMD Radeon RX 9070 XT (RDNA 4) and Ryzen 7 9800X3D on Windows 11. Other GPU vendors and older drivers have not been verified on this branch.
+- Tested only on AMD Radeon RX 9070 XT (RDNA 4) and Ryzen 7 9700X on Windows 11. Other GPU vendors and older drivers have not been verified on this branch.
 - `VICTORY_SLOTS_BITMAP=1` is opt-in rather than default because upstream ScarlettPort testers reported intermittent descriptor corruption with the bitmap allocator enabled.
 - Four geometry-shader and barycentric tests in `victory-shader` (`gs_tests`, `rect::tests`, `barycentric_tests`) fail `PSV0` container validation against older Windows SDK `dxil.dll` builds; the AMD size-query and waterfall tests pass.
 - Ray tracing still carries a heavy CPU and GPU cost compared with the ambient stand-in path.
