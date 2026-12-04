@@ -149,6 +149,7 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    lease: std::sync::Weak<PageLease>,
 }
 
 /// A shared 2 GiB reserved raw-UAV buffer whose 64 MiB chunks are backed
@@ -176,6 +177,21 @@ struct FreePage {
     chunk: Option<usize>,
     at: usize,
     shadow: Arc<Shadow>,
+}
+
+/// Keeps one arena offset assigned until the last recording using it is
+/// released. Returning a retired page does not take MEMORY: list resets
+/// can release leases while the directory is recording into other lists.
+pub(crate) struct PageLease {
+    recycle: std::sync::OnceLock<(Arc<Mutex<Vec<FreePage>>>, FreePage)>,
+}
+
+impl Drop for PageLease {
+    fn drop(&mut self) {
+        if let Some((free, page)) = self.recycle.take() {
+            free.lock().unwrap_or_else(|e| e.into_inner()).push(page);
+        }
+    }
 }
 
 /// A packed structure the builder came to.
@@ -227,6 +243,8 @@ struct Memory {
     packed_sweep: usize,
     /// Places of pages that are free.
     free: Vec<FreePage>,
+    recycled: Arc<Mutex<Vec<FreePage>>>,
+    retired_pages: usize,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -346,6 +364,8 @@ impl Memory {
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
+            recycled: Arc::default(),
+            retired_pages: 0,
             open: Default::default(),
             faulted: 0,
             heaps: HashMap::new(),
@@ -499,14 +519,14 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
-            return false;
-        }
         if let Some(fp) = self.pop_free() {
             self.hold(page, fp);
             return true;
+        }
+        if !self.can_grow() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
+            return false;
         }
         if !self.another() {
             return false;
@@ -539,8 +559,30 @@ impl Memory {
         }
     }
 
+    fn recycle_page(&mut self, page: FreePage) {
+        if let Some(chunk) = page.chunk {
+            self.arena_chunks[chunk].free_pages += 1;
+        }
+        self.free.push(page);
+    }
+
+    /// Makes released leases available to the arena allocator.
+    fn collect_recycled(&mut self) {
+        if self.retired_pages == 0 {
+            return;
+        }
+        let pages = std::mem::take(&mut *self.recycled.lock().unwrap_or_else(|e| e.into_inner()));
+        self.retired_pages -= pages.len();
+        for page in pages {
+            self.recycle_page(page);
+        }
+    }
+
     /// Pops one free arena page and updates its chunk's `free_pages` count.
     fn pop_free(&mut self) -> Option<FreePage> {
+        if self.free.is_empty() {
+            self.collect_recycled();
+        }
         let fp = self.free.pop()?;
         if let Some(ci) = fp.chunk
             && let Some(c) = self.arena_chunks.get_mut(ci)
@@ -601,6 +643,10 @@ impl Memory {
         Some((slot, chunk_offset, Some(chunk_idx), shadow))
     }
 
+    fn can_grow(&self) -> bool {
+        self.pages.len() + self.free.len() + self.retired_pages < MOST
+    }
+
     /// Another arena's pages.
     fn another(&mut self) -> bool {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
@@ -646,6 +692,7 @@ impl Memory {
                 born: self.frame,
                 owners: 0,
                 theirs: false,
+                lease: std::sync::Weak::new(),
             },
         );
         self.order.push(page);
@@ -662,21 +709,22 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                let chunk = held.chunk;
-                let fp = FreePage {
+                let held = self.pages.remove(&page).expect("the retiring page is held");
+                let free = FreePage {
                     slot: held.slot,
                     gpu_offset: held.gpu_offset,
-                    chunk,
+                    chunk: held.chunk,
                     at: held.at,
-                    shadow: held.shadow.clone(),
+                    shadow: held.shadow,
                 };
-                if let Some(ci) = chunk
-                    && let Some(c) = self.arena_chunks.get_mut(ci)
-                {
-                    c.free_pages += 1;
+                if let Some(lease) = held.lease.upgrade() {
+                    // The directory entry goes away now. Only the detached
+                    // arena offset must wait for its recorded readers.
+                    assert!(lease.recycle.set((self.recycled.clone(), free)).is_ok());
+                    self.retired_pages += 1;
+                } else {
+                    self.recycle_page(free);
                 }
-                self.free.push(fp);
-                self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
                 cleared = true;
@@ -1156,6 +1204,63 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
+/// The contiguous GPU backing of a range in the by-address directory.
+pub(crate) struct GpuSource {
+    pub buffer: ID3D12Resource,
+    pub offset: u64,
+    pub shadow: Arc<Shadow>,
+    pub title: u64,
+    pub leases: Vec<Arc<PageLease>>,
+}
+
+pub(crate) fn gpu_source(at: u64, len: u64) -> Option<GpuSource> {
+    MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.gpu_source(at, len)
+}
+
+impl Memory {
+    fn gpu_source(&mut self, at: u64, len: u64) -> Option<GpuSource> {
+        let end = at.checked_add(len.checked_sub(1)?)?;
+        let first = at / PAGE;
+        let last = end / PAGE;
+        let slot = self.copy_of(first)?;
+        // SAFETY: copy_of checked the directory index. Each entry is (slot, offset).
+        let offset = |page| u64::from(unsafe { self.entry(page).add(1).read() });
+        let base = offset(first);
+        for page in first + 1..=last {
+            if self.copy_of(page) != Some(slot) || offset(page) != base + (page - first) * PAGE {
+                return None;
+            }
+        }
+        let (buffer, width) = self.views.get(slot)?;
+        let offset = base + at % PAGE;
+        if offset.checked_add(len)? > *width {
+            return None;
+        }
+        let (shadow, title) = match self.pages.get(&first) {
+            Some(held) => (&held.shadow, held.at as u64 + at % PAGE),
+            None => (self.slot_shadows.get(slot)?.as_ref()?, at),
+        };
+        let (start, size) = shadow.span();
+        if title < start || title.checked_add(len)? > start + size {
+            return None;
+        }
+        let mut source = GpuSource {
+            buffer: buffer.clone(), offset, shadow: shadow.clone(), title, leases: Vec::new(),
+        };
+        for page in first..=last {
+            if let Some(held) = self.pages.get_mut(&page) {
+                let lease = held.lease.upgrade().unwrap_or_else(|| {
+                    let lease = Arc::new(PageLease { recycle: std::sync::OnceLock::new() });
+                    held.lease = Arc::downgrade(&lease);
+                    lease
+                });
+                source.leases.push(lease);
+            }
+        }
+        Some(source)
+    }
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
@@ -1256,7 +1361,8 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    m.collect_recycled();
+    while builds && m.free.len() < SPARE && m.can_grow() && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     #[cfg(feature = "diagnostics")]
     if let Some(program) = list.program_now() {
@@ -1638,6 +1744,68 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gone_recycles_an_arena_offset_only_after_the_capture_lease_drops() {
+        let _one = crate::watch::one_test_at_a_time();
+        let Some(mut memory) = Memory::new() else { return };
+        assert!(memory.another());
+        let free = memory.pop_free().unwrap();
+        let at = 1u64 << 32;
+        let offset = free.gpu_offset;
+        memory.hold(at / PAGE, free);
+        let held = memory.pages.get_mut(&(at / PAGE)).unwrap();
+        held.owners = 1;
+        held.theirs = true;
+        memory.packed.insert(at, Packed { frame: memory.frame, len: 8, header: 0 });
+        let lease = memory.gpu_source(at, 8).unwrap();
+        assert_eq!(lease.leases.len(), 1);
+        let count = memory.free.len();
+        memory.gone(at);
+        assert!(memory.copy_of(at / PAGE).is_none());
+        memory.collect_recycled();
+        assert_eq!(memory.free.len(), count);
+        assert_eq!(memory.retired_pages, 1);
+        drop(lease);
+        memory.collect_recycled();
+        assert_eq!(memory.retired_pages, 0);
+        assert_eq!(memory.free.len(), count + 1);
+        assert_eq!(memory.pop_free().unwrap().gpu_offset, offset);
+    }
+
+    #[test]
+    fn map_at_capacity_reuses_released_pages_but_cannot_outgrow_pinned_pages() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        let _one = crate::watch::one_test_at_a_time();
+        let Some(mut memory) = Memory::new() else { return };
+        assert!(memory.another());
+        let free = memory.pop_free().unwrap();
+        let offset = free.gpu_offset;
+        let old = 1u64 << 32;
+        memory.hold(old / PAGE, free);
+        let held = memory.pages.get_mut(&(old / PAGE)).unwrap();
+        held.owners = 1;
+        held.theirs = true;
+        memory.packed.insert(old, Packed { frame: memory.frame, len: 8, header: 0 });
+        let lease = memory.gpu_source(old, 8).unwrap();
+        // Model the rest of a full arena budget without allocating 3 GiB.
+        while memory.pop_free().is_some() {}
+        memory.retired_pages = MOST - 1;
+        memory.gone(old);
+        assert_eq!(memory.retired_pages, MOST);
+
+        let at = crate::upload::reserve(PAGE as usize).unwrap();
+        let page = at as u64 / PAGE;
+        assert!(memory.possible(page));
+        assert!(!memory.map(page));
+        assert_eq!(memory.arenas.len(), 1);
+        drop(lease);
+        assert!(memory.map(page));
+        assert_eq!(memory.pages[&page].gpu_offset, offset);
+        assert_eq!(memory.arenas.len(), 1);
+        // SAFETY: the test owns the reservation; the arena holds separate memory.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

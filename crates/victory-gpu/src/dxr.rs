@@ -564,8 +564,30 @@ pub(crate) struct CopyBack {
     mapping: Option<crate::watch::Reading>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AnswerPatch {
+    pub(crate) offset: usize,
+    bytes: [u8; ANSWER_BYTES],
+    len: usize,
+}
+
+impl AnswerPatch {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 pub(crate) fn copy_back() -> Option<CopyBack> {
     answers().then(CopyBack::lock)
+}
+
+/// The caller already holds the mapping lock. Take only the ticket lock,
+/// in the same mapping-before-tickets order as answer publication.
+pub(crate) fn copy_back_mapped(_mapping: &crate::watch::Reading) -> Option<CopyBack> {
+    answers().then(|| CopyBack {
+        slots: SLOTS.read().unwrap_or_else(|e| e.into_inner()),
+        mapping: None,
+    })
 }
 
 impl CopyBack {
@@ -595,19 +617,7 @@ impl CopyBack {
         self.mapping.is_some()
     }
 
-    /// Shortens or splits sorted ranges at the answer slots. Excluding
-    /// bytes from the store also protects them when the caller coalesces
-    /// nearby writes, or its snapshot predates the current answer.
-    pub(crate) fn keep_answers(
-        &self,
-        at: usize,
-        parts: &[(usize, usize)],
-    ) -> Option<Vec<(usize, usize)>> {
-        let first = at.checked_add(parts.first()?.0)?;
-        let last = at.checked_add(parts.last()?.1)?;
-        if first >= last {
-            return None;
-        }
+    fn answer_ranges(&self, first: usize, last: usize) -> Vec<(usize, usize)> {
         let mut protected: Vec<_> = self
             .slots
             .overlapping(first, last)
@@ -623,6 +633,47 @@ impl CopyBack {
                 }
             });
         }
+        protected
+    }
+
+    /// Snapshots the answered slices of a copy's source, including physical
+    /// aliases and slots clipped at either end of the copy.
+    pub(crate) fn source_patches(&self, at: usize, len: usize) -> Vec<AnswerPatch> {
+        if at == 0 || len == 0 || self.slots.active.is_empty() {
+            return Vec::new();
+        }
+        let Some(end) = at.checked_add(len) else {
+            return Vec::new();
+        };
+        let mut ranges = self.answer_ranges(at, end);
+        for (from, to) in &mut ranges {
+            *from = (*from).max(at);
+            *to = (*to).min(end);
+        }
+        ranges.sort_unstable();
+        ranges.dedup();
+        ranges.into_iter().filter_map(|(from, to)| {
+            let len = to - from;
+            let mut bytes = [0; ANSWER_BYTES];
+            crate::host::read_into(from as *const u8, &mut bytes[..len])
+                .then_some(AnswerPatch { offset: from - at, bytes, len })
+        }).collect()
+    }
+
+    /// Shortens or splits sorted ranges at the answer slots. Excluding
+    /// bytes from the store also protects them when the caller coalesces
+    /// nearby writes, or its snapshot predates the current answer.
+    pub(crate) fn keep_answers(
+        &self,
+        at: usize,
+        parts: &[(usize, usize)],
+    ) -> Option<Vec<(usize, usize)>> {
+        let first = at.checked_add(parts.first()?.0)?;
+        let last = at.checked_add(parts.last()?.1)?;
+        if first >= last {
+            return None;
+        }
+        let mut protected = self.answer_ranges(first, last);
         if protected.is_empty() {
             return None;
         }
@@ -960,6 +1011,117 @@ mod tests {
     }
 
     #[test]
+    fn copy_snapshots_current_answer_bytes_inside_wider_ranges() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_slots();
+        let mut data = [0u64, 0x0123_4567_89ab_cdef, 0];
+        let at = data.as_mut_ptr() as usize;
+        let ticket = slots_write().hold(at + 8, Backing::Buffer(at)).unwrap();
+        let patches = CopyBack::lock().source_patches(at, 24);
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].offset, 8);
+        assert_eq!(patches[0].bytes(), data[1].to_le_bytes());
+        let clipped = CopyBack::lock().source_patches(at + 10, 3);
+        assert_eq!(clipped[0].offset, 0);
+        assert_eq!(clipped[0].bytes(), &patches[0].bytes()[2..5]);
+        // The next execution sees the current answer.
+        data[1] = 0x2000;
+        let updated = CopyBack::lock().source_patches(at + 8, 8);
+        assert_eq!(updated[0].bytes(), data[1].to_le_bytes());
+        slots_write().release(ticket);
+        assert!(CopyBack::lock().source_patches(at, 24).is_empty());
+        assert_eq!(patches[0].bytes(), 0x0123_4567_89ab_cdefu64.to_le_bytes());
+    }
+
+    #[test]
+    fn placed_and_captured_copies_resolve_answers_on_every_execution() {
+        const TEST: &str = "dxr::tests::placed_and_captured_copies_resolve_answers_on_every_execution";
+        const CHILD: &str = "VICTORY_TEST_COPY_DXR_ANSWERS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, "1")
+                .env("VICTORY_BVH_BUILDER", "1")
+                .env("VICTORY_BVH_SIZE_ANSWER", "1")
+                .env("VICTORY_BVH_SIZE_COPY", "1")
+                .env("VICTORY_COPIES_IN_PLACE", "1")
+                .env("VICTORY_CARD_BUFFERS", "0")
+                .env("VICTORY_INPLACE", "0")
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let _one = crate::watch::one_test_at_a_time();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::host() else { return };
+        assert!(answers());
+        reset_slots();
+        let mut source = [0u64; 3];
+        let src = source.as_mut_ptr() as u64;
+        let mut placed = [0u64; 3];
+        let placed_at = placed.as_mut_ptr() as u64;
+        let mut captured = [0u64; 3];
+        let captured_at = captured.as_mut_ptr() as u64;
+        let mut exact = 0u64;
+        crate::shadow::register(0x2510, src, 24, false);
+        crate::shadow::register(0x2511, placed_at, 24, false);
+        let shadow = crate::shadow::find(src, 24).unwrap();
+        let _destination = crate::shadow::find(placed_at, 24).unwrap();
+        let producer = host.new_list().unwrap();
+        shadow.refresh(&producer, src, 24);
+        shadow.gpu_writes(&producer, src, 24);
+        let (upload, data) = producer.upload(host, 24).unwrap();
+        // SAFETY: the producer writes three qwords in its own shadow.
+        unsafe {
+            data.cast::<[u64; 3]>().write([5, 6, 7]);
+            producer.list.CopyBufferRegion(&shadow.buffer, shadow.offset(src), &upload, 0, 24);
+        }
+        producer.close();
+
+        let src_ticket = slots_write().hold(src as usize + 8, Backing::Buffer(0x2510)).unwrap();
+        let dst_ticket = slots_write().hold(captured_at as usize + 16, Backing::Buffer(0x2512)).unwrap();
+        source[1] = 100;
+        captured[2] = 999;
+        let place = crate::list::record_copy_memory_test(placed_at, src, 24);
+        let capture = crate::list::record_copy_memory_test(captured_at, src, 24);
+        let exact_capture = crate::list::record_copy_memory_test(&raw mut exact as u64, src + 8, 8);
+        for answer in [200, 300] {
+            // Update the active answer after recording, while the producer
+            // continues to supply different GPU bytes at the copy position.
+            source[1] = answer;
+            let titles = [place, capture, exact_capture];
+            let mut runs = vec![&producer];
+            runs.extend(crate::list::host_runs(&titles));
+            host.execute(&runs);
+            assert_eq!(source[1], answer);
+            assert_eq!(placed, [5, answer, 7]);
+            assert_eq!(captured, [5, answer, 999]);
+            assert_eq!(exact, answer);
+        }
+        let snapshot = host.new_list().unwrap();
+        let answer_at = (src + 8) as usize;
+        // Change the source during publication, after the execution has
+        // taken its snapshot and before the capture writes its destination.
+        snapshot.defer_write(answer_at as *mut u8, crate::queue::Written::Value(400), 8);
+        assert!(crate::host::HostList::capture_copy(captured_at as usize, src as usize, 24, |separate| {
+            assert!(separate);
+            snapshot.separate_copy_buffer_states();
+            &snapshot
+        }));
+        snapshot.close();
+        host.execute(&[&snapshot]);
+        assert_eq!(source[1], 400);
+        assert_eq!(captured, [5, 300, 999]);
+        for title in [place, capture, exact_capture] {
+            crate::object::release(title);
+        }
+        slots_write().release(src_ticket);
+        slots_write().release(dst_ticket);
+        crate::shadow::unregister(0x2510, src);
+        crate::shadow::unregister(0x2511, placed_at);
+    }
+
+    #[test]
     fn sizes_are_answered_unless_switched_off() {
         assert!(parse_answers(None));
         assert!(parse_answers(Some("1")));
@@ -1015,6 +1177,51 @@ mod tests {
         );
         slots_write().release(ticket);
         assert_eq!(writable(at, &[(4, 20)]), None);
+    }
+
+    #[test]
+    fn a_capture_preserves_a_newer_answer_through_either_view() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::watch::one_test_at_a_time();
+        reset_slots();
+        const VIEW: usize = 64 << 10;
+        // SAFETY: an anonymous section and two live writable views of it.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, VIEW as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let first = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, VIEW);
+            let alias = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, VIEW);
+            assert!(!first.Value.is_null() && !alias.Value.is_null());
+            let (at, other, id) = (first.Value as usize, alias.Value as usize, section as usize);
+            {
+                let _mapping = crate::watch::title_memory_remapping();
+                crate::inplace::title_memory_view(at, VIEW, id, 0);
+                crate::inplace::title_memory_view(other, VIEW, id, 0);
+            }
+            let older_capture = [1u8; 24];
+            let ticket = slots_write().hold(at + 8, Backing::Section(id, 8)).unwrap();
+            first.Value.cast::<u64>().add(1).write(0x2000);
+            for dst in [at, other] {
+                let guard = CopyBack::lock();
+                crate::host::place::publish_back(dst, &older_capture, Some(&guard));
+                let got = std::slice::from_raw_parts(dst as *const u8, 24);
+                assert_eq!(&got[..8], &[1; 8]);
+                assert_eq!(&got[8..16], &0x2000u64.to_le_bytes());
+                assert_eq!(&got[16..], &[1; 8]);
+            }
+            assert!(slots_write().contains(ticket));
+            slots_write().release(ticket);
+            let _mapping = crate::watch::title_memory_remapping();
+            crate::inplace::views_gone(at, VIEW);
+            crate::inplace::views_gone(other, VIEW);
+            assert_ne!(UnmapViewOfFile(first), 0);
+            assert_ne!(UnmapViewOfFile(alias), 0);
+            assert_ne!(CloseHandle(section), 0);
+        }
     }
 
     #[test]
@@ -1453,6 +1660,8 @@ mod tests {
             .hold(at + 8, Backing::Section(section, (VIEW + 8) as u64))
             .unwrap();
         assert_eq!(writable(alias, &[(4, 20)]), Some(vec![(4, 8), (16, 20)]));
+        assert_eq!(CopyBack::lock().answer_ranges(alias + 8, alias + 16), vec![(alias + 8, alias + 16)]);
+        assert_eq!(CopyBack::lock().answer_ranges(alias + 7, alias + 16), vec![(alias + 8, alias + 16)]);
         first_answer(alias + 8, postbuild_bytes(2).unwrap(), None);
         assert!(writable(at, &[(4, 20)]).is_none());
         let new = slots_write().hold(at + 8, old.backing).unwrap();

@@ -326,7 +326,7 @@ fn cut(runs: &[&HostList]) -> Option<usize> {
         let deferred = list.deferred();
         let reads = |step: &Step| match step {
             &Step::Fill(_, src, len, _) => touches(&written, src, src + len),
-            &Step::Copy(dst, src, len) => touches(&written, src, src + len) || touches(&written, dst, dst + len),
+            &Step::Copy(dst, src, len, _) => touches(&written, src, src + len) || touches(&written, dst, dst + len),
             Step::Texture(upload) => {
                 let (at, len) = upload.staging.memory();
                 touches(&written, at, at + len)
@@ -491,7 +491,7 @@ impl Unlanded {
         }
         let (kind, from, to) = match reads {
             &Step::Fill(_, src, len, _) => (FILL, src, src + len),
-            &Step::Copy(_, src, len) => (STEP_EARLIER, src, src + len),
+            &Step::Copy(_, src, len, _) => (STEP_EARLIER, src, src + len),
             Step::Texture(upload) => {
                 let (at, len) = upload.staging.memory();
                 (TEXTURE, at, at + len)

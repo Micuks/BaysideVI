@@ -142,6 +142,8 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    let replacing = (kind & MEM_REPLACE_PLACEHOLDER != 0 && victory_gpu::bvh_size_copy_enabled())
+        .then(victory_gpu::title_memory_remapping);
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -187,9 +189,12 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_RESERVE_PLACEHOLDER != 0 && !legacy::on() {
         soft::reserved(at as usize, size);
     }
-    if !at.is_null() && !placeholder {
+    if !at.is_null() && replacing.is_some() {
+        victory_gpu::title_memory_remapped(at as usize, size);
+    } else if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    drop(replacing);
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -3143,10 +3148,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         shown_mut().forget(at, size, &slice);
-        if at < base || at + size > end {
-            // Parts of it stay, and are mapped again below.
-            victory_gpu::title_memory_splitting(at, size);
-        }
+        let _splitting = (at < base || at + size > end).then(|| {
+            // Parts of it stay, and are mapped again below with the same backing.
+            victory_gpu::title_memory_splitting_ranges(at, size, base, end)
+        });
         victory_gpu::title_memory_unmapping(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = counted(Call::Unmap, || unsafe {
@@ -3167,6 +3172,15 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice });
+        }
+        drop(_splitting);
+        if gone != 0 {
+            if at < base && !physical.views.contains_key(&at) {
+                victory_gpu::title_memory_unmapping(at, base - at);
+            }
+            if at + size > end && !physical.views.contains_key(&end) {
+                victory_gpu::title_memory_unmapping(end, at + size - end);
+            }
         }
     }
 }
@@ -3274,6 +3288,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         }
         // SAFETY: forward the title's own VirtualFree arguments.
         return unsafe { victory_gpu::title_virtual_free(at, size, kind) };
+    }
+    if kind == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) && victory_gpu::bvh_size_copy_enabled() {
+        // SAFETY: forward the title's arguments, retiring replaced backing on success.
+        return unsafe { victory_gpu::title_virtual_free(address as usize, size, kind) };
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }

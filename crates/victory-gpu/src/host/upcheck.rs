@@ -389,7 +389,7 @@ pub(super) fn order(runs: &[&HostList]) {
             match step {
                 Step::Refresh(_, at, len) => read.push((*at, *at + *len)),
                 Step::GpuWrite(_, at, len) => written.push((*at, *at + *len)),
-                &Step::Copy(dst, src, len) => {
+                &Step::Copy(dst, src, len, _) => {
                     let mut say = |what: &'static str, range: (usize, usize)| {
                         let e = misplaced.1.entry((what, len, dst)).or_default();
                         *e = (e.0 + 1, src, range.1 - range.0);

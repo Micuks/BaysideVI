@@ -1562,7 +1562,7 @@ const OUR_WRITE_BUCKETS: usize = 1 << 16;
 /// Monotonic generation for our own writes to title memory (landings, title
 /// copies, read-backs, kernel reads, remaps).
 static OUR_WRITE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// Generation bumped when a step may write anywhere in title memory (`Step::Run`).
+/// Generation bumped when the changed range of title memory is unknown.
 static OUR_WRITE_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Number of direct writes of ours currently in flight (`OurWriteGuard` / `KernelWrite`).
 static OUR_WRITES_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1713,7 +1713,7 @@ pub(crate) fn note_other_pages(at: usize, len: usize) {
     }
 }
 
-/// Notes a write of ours whose destination range is unknown (e.g. `Step::Run`):
+/// Notes a change of ours whose title-memory range is unknown:
 /// invalidates every earlier early ask and fill.
 pub(crate) fn note_global_our_write() {
     if !our_writes_noted() {
@@ -5121,7 +5121,21 @@ pub fn writing(at: usize, len: usize) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite {
+    first: usize,
+    last: usize,
+    reported: bool,
+}
+
+impl KernelWrite {
+    /// For a kernel API that reports the actual bytes stored.
+    pub(crate) fn written(mut self, at: usize, len: usize) {
+        self.reported = true;
+        if len != 0 {
+            wrote(at, len);
+        }
+    }
+}
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -5181,17 +5195,19 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite { first, last: if len == 0 { first } else { last }, reported: false }
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
-        if self.0 == self.1 {
+        if self.first == self.last {
             return;
         }
-        note_our_write(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
+        if !self.reported {
+            note_our_write(self.first * BLOCK, (self.last - self.first) * BLOCK);
+        }
         let mut kernel = KERNEL_WRITES.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = kernel.iter().position(|&r| r == (self.0, self.1)) {
+        if let Some(i) = kernel.iter().position(|&r| r == (self.first, self.last)) {
             kernel.swap_remove(i);
             KERNEL_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -5349,6 +5365,85 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&g, &blocks);
+}
+
+thread_local! {
+    /// Surviving ranges of a view split currently in progress on this thread:
+    /// those ranges keep their exact section backing and must not retire live
+    /// capture targets when `title_memory_unmapping` / `title_memory_remapped`
+    /// run for the temporary placeholder tear-down.
+    static SPLIT_KEEP: std::cell::Cell<[(usize, usize); 2]> = const { std::cell::Cell::new([(0, 0); 2]) };
+}
+
+/// Restores [`SPLIT_KEEP`] when a view-splitting step ends (pinned to the creating thread).
+pub struct SplittingGuard {
+    prev: [(usize, usize); 2],
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for SplittingGuard {
+    fn drop(&mut self) {
+        SPLIT_KEEP.set(self.prev);
+    }
+}
+
+/// [`title_memory_splitting`] for a view `[at, at + len)` whose middle
+/// `[remove_start, remove_end)` is unmapped while the surviving head/tail
+/// ranges are immediately remapped to the same section backing.
+pub fn title_memory_splitting_ranges(
+    at: usize,
+    len: usize,
+    remove_start: usize,
+    remove_end: usize,
+) -> SplittingGuard {
+    title_memory_splitting(at, len);
+    let end = at.saturating_add(len);
+    let keep = [
+        (at, remove_start.clamp(at, end)),
+        (remove_end.clamp(at, end), end),
+    ];
+    let prev = SPLIT_KEEP.replace(keep);
+    SplittingGuard { prev, _not_send: std::marker::PhantomData }
+}
+
+fn notify_mapping_changed(at: usize, end: usize) {
+    if at >= end {
+        return;
+    }
+    let keep = SPLIT_KEEP.get();
+    if keep[0].0 >= keep[0].1 && keep[1].0 >= keep[1].1 {
+        crate::host::place::mapping_changed(at, end);
+        return;
+    }
+    let mut spans = [(at, end), (0, 0), (0, 0)];
+    let mut count = 1usize;
+    for (k_from, k_to) in keep {
+        if k_from >= k_to {
+            continue;
+        }
+        let mut next = [(0, 0); 3];
+        let mut n = 0usize;
+        for &(s_from, s_to) in &spans[..count] {
+            if s_to <= k_from || s_from >= k_to {
+                next[n] = (s_from, s_to);
+                n += 1;
+            } else {
+                if s_from < k_from {
+                    next[n] = (s_from, k_from);
+                    n += 1;
+                }
+                if k_to < s_to {
+                    next[n] = (k_to, s_to);
+                    n += 1;
+                }
+            }
+        }
+        spans = next;
+        count = n;
+    }
+    for &(s_from, s_to) in &spans[..count] {
+        crate::host::place::mapping_changed(s_from, s_to);
+    }
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -5594,6 +5689,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    notify_mapping_changed(at, at.saturating_add(len));
     note_our_write(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
@@ -5606,6 +5702,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     note_our_write(at, len);
+    notify_mapping_changed(at, at.saturating_add(len));
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -5631,16 +5728,22 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    let end = if len == 0 {
-        watched_free_end(at, || allocation_end(at, at))
-    } else {
-        at.saturating_add(len)
-    };
     let _released = crate::inplace::title_memory_released(at, || native_free_end(at, len, || allocation_end(at, at)));
     if let Some(mut ranges) = gpu_only_freeing() {
         gpu_only_freed(&mut ranges, at, len);
     }
+    let end = copy_tracking_free_end(at, len, || allocation_end(at, at));
     forget_freed(at, len, end);
+}
+
+fn copy_tracking_free_end(at: usize, len: usize, whole_end: impl FnOnce() -> usize) -> usize {
+    if len != 0 {
+        at.saturating_add(len)
+    } else if crate::host::place::bvh_size_copy_enabled() {
+        whole_end()
+    } else {
+        watched_free_end(at, whole_end)
+    }
 }
 
 /// Only look for an entire reservation when there is view bookkeeping for it.
@@ -5662,6 +5765,12 @@ fn forget_freed(at: usize, len: usize, end: usize) {
     }
     if end <= at {
         return;
+    }
+    if crate::host::place::bvh_size_copy_enabled() {
+        crate::host::place::retire_targets(
+            at / KERNEL_PAGE * KERNEL_PAGE,
+            end.checked_next_multiple_of(KERNEL_PAGE).unwrap_or(usize::MAX),
+        );
     }
     let first = at / BLOCK;
     let end = end.div_ceil(BLOCK);
@@ -5728,17 +5837,22 @@ unsafe fn virtual_free<C: FnOnce()>(
     prepare: Option<impl FnOnce(usize) -> C>,
 ) -> windows_sys::core::BOOL {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
-    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, VirtualFree};
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, VirtualFree};
 
+    let preserve = kind == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
     let valid = at != 0
         && at.checked_add(len).is_some()
-        && (kind == MEM_DECOMMIT || (kind == MEM_RELEASE && len == 0));
-    if !valid {
+        && (kind == MEM_DECOMMIT || (kind == MEM_RELEASE && len == 0) || preserve);
+    if !valid || preserve && !crate::host::place::bvh_size_copy_enabled() {
         // SAFETY: forward the title's arguments to the OS unchanged.
         return unsafe { VirtualFree(at as *mut _, len, kind) };
     }
     let changing = crate::dxr::title_memory_freeing()
-        .or_else(|| (prepare.is_some() || crate::inplace::level() != 0).then(title_memory_remapping));
+        .or_else(|| (prepare.is_some() || crate::inplace::level() != 0 || crate::host::place::bvh_size_copy_enabled()).then(title_memory_remapping));
+    if preserve && memory_info(at).is_some_and(|info| info.State == MEM_RESERVE) {
+        // SAFETY: splitting an unbacked placeholder changes no backing.
+        return unsafe { VirtualFree(at as *mut _, len, kind) };
+    }
     let end = std::cell::OnceCell::new();
     let whole_end = || *end.get_or_init(|| allocation_end(at, at));
     let committed = prepare.map(|prepare| prepare(if len == 0 { whole_end() - at } else { len }));
@@ -5755,11 +5869,7 @@ unsafe fn virtual_free<C: FnOnce()>(
     };
     // Address-backed D3D12 heaps lock native pages against VirtualFree.
     let released = crate::inplace::title_memory_released(at, || native_free_end(at, len, whole_end));
-    let watched_end = if len == 0 {
-        end.get().copied().unwrap_or_else(|| watched_free_end(at, whole_end))
-    } else {
-        at + len
-    };
+    let watched_end = end.get().copied().unwrap_or_else(|| copy_tracking_free_end(at, len, whole_end));
     let gpu_only = gpu_only_freeing();
     // SAFETY: the title supplies the address, size and free type.
     let freed = unsafe { VirtualFree(at as *mut _, len, kind) };
@@ -9061,7 +9171,7 @@ mod kernel_write_tests {
         assert!(!our_any_writes_clean(addr_c, addr_c + PAGE, gen1));
         assert!(our_any_writes_clean(addr_b, addr_b + PAGE, gen1));
 
-        // Global write (`Step::Run`) invalidates all earlier generations.
+        // A global write invalidates all earlier generations.
         let gen2 = our_write_gen();
         assert!(our_direct_writes_clean(addr_b / PAGE, addr_b / PAGE + 1, gen2));
         note_global_our_write();

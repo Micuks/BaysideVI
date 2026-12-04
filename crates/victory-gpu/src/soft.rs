@@ -678,6 +678,29 @@ pub fn title_memory_there(at: usize, len: usize) -> bool {
     crate::texture::committed(at as *const u8, len) && !any(at, at.saturating_add(len))
 }
 
+/// Whether a capture can reach every byte through the software table or a
+/// native view. The caller holds the mapping guard.
+pub(crate) fn capture_target_there(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len) else { return false };
+    if !any(at, end) {
+        return crate::texture::committed(at as *const u8, len);
+    }
+    let mut pos = at;
+    while pos < end {
+        let next = ((pos / PAGE + 1) * PAGE).min(end);
+        let there = if SOFT.get(pos / PAGE) {
+            HOOKS.get().is_some()
+        } else {
+            crate::texture::committed(pos as *const u8, next - pos)
+        };
+        if !there {
+            return false;
+        }
+        pos = next;
+    }
+    true
+}
+
 /// Whether the table's changes are told so that nothing read of a page before
 /// all was told counts as what is there (`VICTORY_SOFT_TOLD`, on; `0`: told as
 /// before, with the three holes `what_is_not_told_changed_is_what_was_read` of
@@ -1218,12 +1241,25 @@ pub(crate) fn through(
     write: bool,
     mut plain: impl FnMut(usize, *mut u8, usize) -> bool,
 ) -> Option<bool> {
+    through_counted(at, host, len, write, |at, host, len| {
+        if plain(at, host, len) { len } else { 0 }
+    }).map(|done| done == len)
+}
+
+/// Like `through`, with the total bytes transferred across both kinds of pages.
+pub(crate) fn through_counted(
+    at: usize,
+    host: *mut u8,
+    len: usize,
+    write: bool,
+    mut plain: impl FnMut(usize, *mut u8, usize) -> usize,
+) -> Option<usize> {
     let end = at.checked_add(len)?;
     if len == 0 || !any(at, end) {
         return None;
     }
     let hooks = HOOKS.get()?;
-    let mut ok = true;
+    let mut copied = 0;
     // A run of pages not the table's, copied in one go.
     let mut run: Option<usize> = None;
     let batch_rw = BATCH_RW.get().copied();
@@ -1232,7 +1268,7 @@ pub(crate) fn through(
         let next = ((piece / PAGE + 1) * PAGE).min(end);
         if SOFT.get(piece / PAGE) {
             if let Some(from) = run.take() {
-                ok &= plain(from, host.wrapping_add(from - at), piece - from);
+                copied += plain(from, host.wrapping_add(from - at), piece - from);
             }
             if let Some(batch_rw) = batch_rw {
                 let mut soft_end = next;
@@ -1244,6 +1280,7 @@ pub(crate) fn through(
                 while pos < soft_end {
                     let done = batch_rw(pos, host.wrapping_add(pos - at), soft_end - pos, write);
                     if done > 0 {
+                        copied += done;
                         pages += ((pos + done - 1) / PAGE - pos / PAGE + 1) as u64;
                         if write {
                             bytes_changed(pos, done);
@@ -1253,7 +1290,7 @@ pub(crate) fn through(
                     if pos < soft_end {
                         // Not the table's any more (unmapped meanwhile): fall back for this page.
                         let next_p = ((pos / PAGE + 1) * PAGE).min(soft_end);
-                        ok &= plain(pos, host.wrapping_add(pos - at), next_p - pos);
+                        copied += plain(pos, host.wrapping_add(pos - at), next_p - pos);
                         pages += 1;
                         pos = next_p;
                     }
@@ -1267,11 +1304,14 @@ pub(crate) fn through(
             if !done {
                 // Not the table's any more (unmapped meanwhile): as a page
                 // that is not there.
-                ok &= plain(piece, host_at, next - piece);
-            } else if write {
-                // Our own write, there now: this page and the others showing
-                // its physical page.
-                bytes_changed(piece, next - piece);
+                copied += plain(piece, host_at, next - piece);
+            } else {
+                copied += next - piece;
+                if write {
+                    // Our own write, there now: this page and the others showing
+                    // its physical page.
+                    bytes_changed(piece, next - piece);
+                }
             }
             COUNTS[usize::from(write)].fetch_add(1, Ordering::Relaxed);
         } else if run.is_none() {
@@ -1280,9 +1320,9 @@ pub(crate) fn through(
         piece = next;
     }
     if let Some(from) = run {
-        ok &= plain(from, host.wrapping_add(from - at), end - from);
+        copied += plain(from, host.wrapping_add(from - at), end - from);
     }
-    Some(ok)
+    Some(copied)
 }
 
 /// An access to `at` faulted (`write`: a write): whether the runtime mapped

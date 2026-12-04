@@ -137,7 +137,7 @@ fn submit_cut(this: This, lists: &[This]) {
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
-            .position(|&l| crate::list::cut_list(l))
+            .position(|&l| crate::list::waits_between_parts(l))
             .unwrap_or(lists.len())
     } else {
         0
@@ -164,10 +164,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let (taken, order) = crate::list::detach(&lists[..first]);
         host.execute_late(taken, order);
     } else if first > 0 {
-        let now: Vec<_> = lists[..first]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
+        let now = crate::list::host_runs(&lists[..first]);
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -239,10 +236,7 @@ fn submit_split(this: This, lists: &[This]) {
         )
     });
     if cut > 0 {
-        let now: Vec<_> = lists[..cut]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
+        let now = crate::list::host_runs(&lists[..cut]);
         host.execute(&now);
     }
     if cut < lists.len() {
@@ -643,10 +637,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        let host_lists: Vec<_> = lists
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
+        let host_lists = crate::list::host_runs(lists);
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
@@ -1450,6 +1441,63 @@ mod tests {
         } else {
             0x70
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn placed_copy_parts_run_with_copy_flags_off() {
+        const TEST: &str = "queue::tests::placed_copy_parts_run_with_copy_flags_off";
+        const CHILD: &str = "VICTORY_TEST_PLACED_COPY_FLAGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, "1")
+                .env("VICTORY_BVH_SIZE_COPY", "0")
+                .env("VICTORY_CUT_WAITS", "0")
+                .env("VICTORY_QUEUE_WAIT", "1")
+                .env("VICTORY_COPIES_IN_PLACE", "1")
+                .env("VICTORY_INPLACE", "0")
+                .env("VICTORY_CARD_BUFFERS", "0")
+                .env("VICTORY_ASYNC_SUBMIT", "0")
+                .env("VICTORY_THIN", "0")
+                .env("VICTORY_LATE_WAIT", "0")
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let _one = crate::watch::one_test_at_a_time();
+        let Some(host) = crate::host::host() else { return };
+        assert!(!cuts());
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut fence = null;
+        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        for held in [false, true] {
+            let (mut source, mut dest, mut tail) = (0u64, 0u64, 0u64);
+            let src = &raw mut source as u64;
+            let dst = &raw mut dest as u64;
+            crate::shadow::register(0x2503, src, 8, false);
+            crate::shadow::register(0x2504, dst, 8, false);
+            let source_copy = crate::shadow::find(src, 8).unwrap();
+            let _dest_copy = crate::shadow::find(dst, 8).unwrap();
+            let recording = crate::list::record_placed_copy_test(host, &source_copy, dst as usize, (&raw mut tail).cast());
+            if held {
+                assert_eq!(wait(q, fence, 1), S_OK);
+            }
+            execute(q, 1, &recording);
+            if held {
+                assert_eq!((source, dest, tail), (0, 0, 0));
+                assert_eq!(crate::fence::signal(fence, 1), S_OK);
+            }
+            assert_eq!((source, dest, tail), (2, 2, 3), "fence-held: {held}");
+            slot::<extern "system" fn(This) -> u32>(recording, 0x10)(recording);
+            crate::shadow::unregister(0x2503, src);
+            crate::shadow::unregister(0x2504, dst);
+        }
+        slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
+        release(q);
     }
 
     #[test]

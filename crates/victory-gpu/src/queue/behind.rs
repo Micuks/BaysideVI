@@ -863,9 +863,7 @@ impl Work for Job {
             Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => (lists, order),
             _ => return false,
         };
-        // The last of its lists that writes there decides, as for the
-        // lists of the submission the wait is taken along with.
-        order.iter().rev().any(|&i| crate::host::will_meet(lists[i].host(), wait))
+        crate::host::will_meet(order.iter().map(|&i| lists[i].host()), wait)
     }
 
     fn borrow_on() -> bool {
@@ -950,7 +948,7 @@ impl Work for Job {
             Job::Value(wait) => {
                 let met = wait.met()
                     || crate::host::late_met_known(wait) == Some(true)
-                    || hosts().any(|list| crate::host::will_meet(list, wait));
+                    || crate::host::will_meet(hosts(), wait);
                 if !met {
                     return refused(END_VALUE, next);
                 }
@@ -1368,7 +1366,7 @@ fn jobs_of(this: This, lists: &[This], prep: Option<std::sync::Arc<crate::host::
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
-    let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+    let first = lists.iter().position(|&l| crate::list::waits_between_parts(l)).unwrap_or(lists.len());
     #[cfg(feature = "diagnostics")]
     crate::capture::op(queue, || {
         let named: Vec<String> = lists

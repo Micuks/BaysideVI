@@ -5415,6 +5415,10 @@ impl Shadow {
         self.written.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn stores_kept(&self) -> bool {
+        self.changes_only.load(Ordering::Relaxed)
+    }
+
     /// `bytes` were put into title memory at `address`, and the submission
     /// being prepared copies the same to the copy at that copy's place in its
     /// list: the reference (the CPU's side of a copy in the card's memory, the
@@ -6546,6 +6550,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         changed(start, entry.end);
         if entry.owns_memory {
             crate::dxr::buffer_released(resource, start as usize, entry.end as usize);
+            crate::host::place::mapping_changed(start as usize, entry.end as usize);
         }
     }
     map.remove(&(start, resource));

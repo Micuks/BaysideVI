@@ -168,14 +168,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         });
                     }
                 }
+                out.extend(flight.writes.iter().map(|&(at, _, bytes)| Writer {
+                    shadow: None,
+                    from: at,
+                    to: at + bytes,
+                    copy: false,
+                }));
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
-            Late::Write(at, _, bytes) => out.push(Writer {
-                shadow: None,
-                from: *at,
-                to: *at + *bytes,
-                copy: false,
-            }),
             Late::Signal(..) => {}
         }
     }
@@ -229,8 +229,6 @@ enum Does {
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
     Placed { dst: usize, src: usize, len: usize },
-    /// Anything, anywhere.
-    Run,
 }
 
 fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -276,7 +274,6 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
         match *d {
-            Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
@@ -538,7 +535,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
-                &Step::Copy(dst, src, len) => Does::Copy {
+                &Step::Copy(dst, src, len, _) => Does::Copy {
                     dst,
                     src,
                     len,
@@ -564,7 +561,6 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     from: *at,
                     to: *at + *len,
                 },
-                Step::Run(_) => Does::Run,
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
@@ -780,6 +776,10 @@ impl Host {
             }
             (line.written.clone(), copies(&line))
         };
+        // A committed copy must check both complete title spans on the CPU.
+        if runs.iter().any(|list| list.deferred().copies.iter().any(|step| matches!(step, Step::Copy(_, _, _, true)))) {
+            return None;
+        }
         let looked = crate::timeline::span("steps on the card: whether in the way");
         blocked_by(&written, runs, false)?;
         let read = copied_read(&copies, runs);
@@ -1291,7 +1291,6 @@ mod tests {
     #[test]
     fn steps_in_the_way_are_refused() {
         let taken = copy(1000, 5000, 100, true);
-        assert!(plan(&[taken, Does::Run], 2, true, &mut None).is_err());
         // A texture that itself waits for flights; a fill that cannot be
         // taken but waits.
         assert!(plan(&[taken, Does::Read { from: 1, to: 2, asked: true }], 2, true, &mut None).is_err());

@@ -125,7 +125,7 @@ struct List {
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
-    /// list is cut at its waits for memory values ([`cut`]).
+    /// list is cut at waits for memory values and CPU-visible GPU copies ([`cut`]).
     #[cfg(windows)]
     earlier: Vec<Part>,
     /// The waits recorded before the first work of `host`: the queue stands
@@ -173,7 +173,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
-        if list.earlier.is_empty() {
+        if list.earlier.iter().all(|part| part.waits.is_empty()) && list.gate.is_empty() {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }
     }
@@ -187,6 +187,17 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// The host recordings in a synchronous submission, including parts made
+/// by GPU copies when waits are handled at the title-list level.
+#[cfg(windows)]
+pub(crate) fn host_runs<'a>(lists: &[This]) -> Vec<&'a crate::host::HostList> {
+    lists.iter().filter(|l| !l.is_null()).flat_map(|&l| {
+        // SAFETY: a submitted title list, kept alive until the run ends.
+        let list = unsafe { &*l.cast::<List>() };
+        list.earlier.iter().map(|p| &p.host).chain(list.host.iter())
+    }).collect()
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -209,6 +220,11 @@ struct Taken {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn from_test(host: crate::host::HostList) -> Self {
+        Self(Box::new(Taken { host, _uploads: Vec::new(), _state: Default::default() }))
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.0.host
     }
@@ -325,7 +341,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// console, never earlier, and nothing can wait for itself that way (a
 /// part has no wait after its first work).
 #[cfg(windows)]
-fn cut(this: This, wait: ValueWait) {
+fn cut(this: This, wait: Option<ValueWait>) {
     if this.is_null() {
         return;
     }
@@ -336,24 +352,30 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     if current.untouched() {
-        list.gate.push(wait);
+        list.gate.extend(wait);
         return;
     }
     let Some(fresh) = fresh_list() else {
-        // shortcut: without a new host list the wait stands before the part
-        // it was recorded in.
+        if wait.is_none() {
+            crate::host::fail(format_args!("no host list for commands after a GPU title copy"));
+        }
+        // Without a new host list the wait stands before the part it was
+        // recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
-        list.gate.push(wait);
+        list.gate.extend(wait);
         return;
     };
     current.close();
-    static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+    if wait.is_some() {
+        static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+        }
     }
     if let Some(done) = list.host.replace(fresh) {
-        let waits = std::mem::replace(&mut list.gate, vec![wait]);
+        let waits = std::mem::take(&mut list.gate);
+        list.gate.extend(wait);
         list.earlier.push(Part { waits, host: done });
     }
     // What the title set so far, on the new host list.
@@ -365,17 +387,16 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
-/// Whether list `this` recorded a wait for a memory value (with waits cut
-/// into lists).
+/// Whether list `this` has an internal wait, including a wait at its start.
 #[cfg(windows)]
-pub(crate) fn cut_list(this: This) -> bool {
+pub(crate) fn waits_between_parts(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     // SAFETY: one of our lists, closed and submitted: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    !list.earlier.is_empty() || !list.gate.is_empty()
+    !list.gate.is_empty() || list.earlier.iter().any(|part| !part.waits.is_empty())
 }
 
 /// Visits every closed [`crate::host::HostList`] of `lists` in submission
@@ -422,22 +443,21 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
 /// last.
-/// shortcut: a list the submission names a second time runs again only if
-/// it has one part and that part is in the entry being filled; otherwise
-/// the second naming is dropped (logged once).
+/// A list with no internal waits can run again in the entry being filled.
+/// A repeated list that crosses entries runs once (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its one host list is (entry, place), or none
-    // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    // The lists taken: entry and host-list range, if none of those hosts
+    // stands at an internal memory wait.
+    let mut seen: Vec<(This, Option<(usize, std::ops::Range<usize>)>)> = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend(places.clone()),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -463,7 +483,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
+        let repeat = earlier.iter().all(|part| part.waits.is_empty()) && gate.is_empty();
+        let start = parts.last().map_or(0, |(_, taken, _)| taken.len());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
@@ -495,9 +516,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            last = Some((entry, place));
+            last = Some((entry, start..place + 1));
         }
-        seen.push((this, if single { last } else { None }));
+        seen.push((this, if repeat { last } else { None }));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -509,6 +530,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    if lists.iter().copied().any(|this| {
+        // SAFETY: a submitted title list whose recording is closed.
+        unsafe { this.cast::<List>().as_ref() }.is_some_and(|list| !list.earlier.is_empty())
+    }) {
+        // The callers that hold internal waits use detach_parts directly.
+        // Here the extra host lists are only recording cuts for GPU copies.
+        let mut parts = detach_parts(lists);
+        debug_assert!(parts.len() <= 1 && parts.iter().all(|p| p.0.is_empty()));
+        return parts.pop().map_or_else(Default::default, |(_, taken, order)| (taken, order));
+    }
     let mut taken: Vec<(This, Detached)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
@@ -895,18 +926,88 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 }
 
 /// A copy of title memory that `list` records: on the card at its place in
-/// the list ([`crate::host::HostList::place_copy`]), or at submission.
+/// the list ([`crate::host::HostList::place_copy_in`]), after copy-back for a
+/// BVH size, or at submission.
 #[cfg(windows)]
-fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
-    if len == 0 {
+fn buffer_copy(this: This, to: *mut u8, from: *const u8, len: usize) {
+    if !valid_copy(to as usize, from as usize, len) {
         return;
     }
-    crate::bake::copied_into(to as usize, len);
-    if list.place_copy(to as usize, from as usize, len) {
-        with_state(this, |_, state| state.copied());
-    } else {
-        list.defer_copy(to, from, len);
+    if !record_gpu_copy(this, to as usize, from as usize, len) {
+        cpu_copy_recording(this, to as usize, from as usize, len).defer_copy(to, from, len);
     }
+}
+
+#[cfg(windows)]
+fn valid_copy(dst: usize, src: usize, len: usize) -> bool {
+    dst != 0 && src != 0 && len != 0 && dst.checked_add(len).is_some() && src.checked_add(len).is_some()
+}
+
+#[cfg(windows)]
+fn cpu_copy_recording<'a>(this: This, dst: usize, src: usize, len: usize) -> &'a crate::host::HostList {
+    if host_list(this).is_some_and(|list| list.copy_needs_earlier_writes(dst, src, len)) {
+        cut(this, None);
+    }
+    host_list(this).expect("a recording list is live")
+}
+
+#[cfg(windows)]
+fn record_gpu_copy(this: This, dst: usize, src: usize, len: usize) -> bool {
+    use crate::host::HostList;
+
+    crate::bake::copied_into(dst, len);
+    let recording = |separate: bool| {
+        if !separate {
+            return cpu_copy_recording(this, dst, src, len);
+        }
+        cut(this, None);
+        let list = host_list(this).expect("a recording list is live");
+        list.separate_copy_buffer_states();
+        list
+    };
+    if !HostList::place_copy_in(dst, src, len, recording) && !HostList::capture_copy(dst, src, len, recording) {
+        return false;
+    }
+    with_state(this, |_, state| state.copied());
+    if host_list(this).is_some_and(HostList::ends_copy_recording) {
+        // State replay makes the remainder independently submit-able. The
+        // submission only cuts here if its CPU preparation needs the bytes.
+        cut(this, None);
+    }
+    true
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn record_placed_copy_test(
+    host: &crate::host::Host,
+    src: &std::sync::Arc<crate::shadow::Shadow>,
+    dst: usize,
+    tail: *mut u8,
+) -> This {
+    let this = Box::into_raw(boxed(0, std::ptr::null(), false)).cast();
+    let producer = host_list(this).unwrap();
+    let (at, len) = src.span();
+    src.refresh(producer, at, len);
+    src.gpu_writes(producer, at, len);
+    let (upload, data) = producer.upload(host, len).unwrap();
+    // SAFETY: live buffers of the same size, with COMMON buffer promotion.
+    unsafe {
+        data.cast::<u64>().write(2);
+        producer.list.CopyBufferRegion(&src.buffer, src.offset(at), &upload, 0, len);
+    }
+    assert!(record_gpu_copy(this, dst, at as usize, len as usize));
+    assert_eq!(host_runs(&[this]).len(), 3);
+    defer_write(this, tail as u64, Written::Value(3), 8);
+    assert_eq!(close(this), S_OK);
+    this
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn record_copy_memory_test(dst: u64, src: u64, len: u64) -> This {
+    let this = Box::into_raw(boxed(0, std::ptr::null(), false)).cast();
+    copy_memory(this, dst, src, len, 0);
+    assert_eq!(close(this), S_OK);
+    this
 }
 
 /// Buffer to buffer: both are host memory, copied at submission.
@@ -919,11 +1020,11 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if host_list(this).is_some()
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
-        buffer_copy(this, list, to, from, len as usize);
+        buffer_copy(this, to, from, len as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1007,7 +1108,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            buffer_copy(this, list, to, from, a.min(b) as usize);
+            buffer_copy(this, to, from, a.min(b) as usize);
         }
     }
     #[cfg(not(windows))]
@@ -1488,27 +1589,16 @@ extern "system" fn clear_dsv(
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
-/// are title memory, copied at submission like buffer copies (if mapped).
+/// are title memory, handled like buffer copies.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && dst != 0
-        && src != 0
+    if host_list(this).is_some()
+        && let Ok(len) = usize::try_from(len)
+        && valid_copy(dst as usize, src as usize, len)
+        && !record_gpu_copy(this, dst as usize, src as usize, len)
     {
-        let len = len as usize;
-        crate::bake::copied_into(dst as usize, len);
-        if list.place_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.copied());
-            return;
-        }
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        cpu_copy_recording(this, dst as usize, src as usize, len)
+            .defer_committed_copy(dst as *mut u8, src as *const u8, len);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
@@ -2281,7 +2371,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     // The list is cut here, and the wait stands before what follows.
     #[cfg(windows)]
     if crate::queue::cuts() {
-        cut(this, wait);
+        cut(this, Some(wait));
         return;
     }
     VALUE_WAITS

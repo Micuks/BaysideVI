@@ -33,7 +33,7 @@
 //!
 //! At the submission's turn on the lane, only order-dependent work remains:
 //! validating against intervening queue wait-floors and our own title-memory
-//! writes (landings, title buffer copies, remaps, `Step::Run`), acquiring
+//! writes (landings, title buffer copies, remaps), acquiring
 //! `FlightGuard`s, installing the validated early ask (and asking only any
 //! invalidated or missing ranges), refreshing any flight-held copies, taking
 //! snapshots, uploading card buffers, and sending. With the switch off (and
@@ -605,7 +605,7 @@ fn plan_steps(
     if let Some(fills) = fills.filter(|_| part_index == 0) {
         for (step, what) in steps.iter().enumerate() {
             match what {
-                Step::Copy(..) | Step::Placed(..) | Step::Run(..) => fills.over = true,
+                Step::Copy(..) | Step::Placed(..) => fills.over = true,
                 &Step::Fill(dst, src, len, _) if !fills.over => {
                     fills.found.push((EarlyFill { list_id, mark, step, src, len }, dst));
                 }
@@ -641,10 +641,12 @@ fn run_prep(prep: &SubmissionPrep) {
 
     let mut fronts: Vec<FoldedList> = Vec::new();
     let mut fills = do_copy.then(Fills::default);
+    let mut has_captured_copy = false;
 
     let mut plan_list = |list: &HostList, part_index: usize| {
         list.take_coming_early();
         let deferred = list.deferred();
+        has_captured_copy |= !deferred.copy_ranges.is_empty();
         fronts.push(plan_steps(list.id(), part_index, &deferred.copies, textures_wide, fills.as_mut()));
     };
 
@@ -663,6 +665,9 @@ fn run_prep(prep: &SubmissionPrep) {
         }
         None => {}
     }
+
+    // A later part may only read its copy's destination after landing.
+    let do_copy = do_copy && !has_captured_copy;
 
     // Extract part-0 ask ranges and copy spans from `fronts` before handing
     // `fronts` to `result` (which allows `unfold` to proceed).
@@ -988,7 +993,7 @@ impl TurnPrep {
                     prep: list.prep(),
                     id: list.id(),
                     mark: steps_mark(&deferred.copies),
-                    writes_title: deferred.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..) | Step::Run(..))),
+                    writes_title: !deferred.copy_ranges.is_empty() || deferred.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..))),
                     front,
                 }
             })
