@@ -9,11 +9,12 @@
 //! title sets it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
-use crate::descriptor::View;
+use crate::descriptor::{RtvRecord, View};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -23,6 +24,7 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::resource::HostTexture;
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
@@ -397,8 +399,9 @@ pub(crate) struct State {
     /// the host list is given when the targets are set on it again
     /// ([`State::set_again`]), whatever the title wrote into the
     /// descriptors since.
-    target_views: Vec<crate::descriptor::RtvRecord>,
-    depth_view: Option<crate::descriptor::RtvRecord>,
+    target_views: Vec<RtvRecord>,
+    depth_view: Option<RtvRecord>,
+    bound_targets: BoundTargets,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -767,8 +770,9 @@ struct Scratch {
     /// constants.
     addresses: Vec<u64>,
     constants: Vec<u32>,
-    /// [`State::set_targets`]: the host's render target views.
+    /// [`State::set_targets`]: the host's views and their resolved textures.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    target_copies: Vec<Option<Arc<HostTexture>>>,
     /// [`State::table_lists`]: the words of the stage's own lists, where
     /// the stage reads each table's list, and the entries one table
     /// selects.
@@ -780,12 +784,13 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, target_copies, words, starts, selected } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
+        target_copies.reuse();
         words.reuse();
         starts.reuse();
         selected.reuse();
@@ -2088,6 +2093,36 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// The last output-merger binding recorded on a particular list recording.
+#[derive(Default)]
+struct BoundTargets {
+    list: Option<u64>,
+    rtvs: Vec<BoundTarget>,
+    dsv: Option<BoundTarget>,
+}
+
+struct BoundTarget {
+    record: RtvRecord,
+    texture: Option<Weak<HostTexture>>,
+}
+
+impl BoundTarget {
+    fn new(record: RtvRecord, texture: Option<&Arc<HostTexture>>) -> Self {
+        Self { record, texture: texture.map(Arc::downgrade) }
+    }
+
+    fn matches(&self, record: RtvRecord, texture: Option<&Arc<HostTexture>>) -> bool {
+        self.record == record
+            && match (&self.texture, texture) {
+                // The weak reference pins the allocation's identity without
+                // keeping the D3D resource alive beyond its usual owners.
+                (Some(bound), Some(now)) => std::ptr::eq(bound.as_ptr(), Arc::as_ptr(now)),
+                (None, None) => record.resource.is_null(),
+                _ => false,
+            }
+    }
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
@@ -2121,6 +2156,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            bound_targets,
             viewports,
             scissors,
             blend,
@@ -2177,6 +2213,9 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        bound_targets.list = None;
+        bound_targets.rtvs.reuse();
+        bound_targets.dsv = None;
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -2525,11 +2564,52 @@ impl State {
         #[cfg(feature = "diagnostics")]
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
+        let mut copies = std::mem::take(&mut self.scratch.target_copies);
+        copies.extend(self.target_views.iter().map(|record| crate::resource::host_copy(record.resource)));
+        let depth = self.depth_view.and_then(|record| crate::resource::host_copy(record.resource));
+        let bound = &self.bound_targets;
+        // A clear can reuse the CPU descriptor slots. OMSetRenderTargets
+        // already copied their contents into this recording.
+        let unchanged = bound.list == Some(list.id())
+            && !list.has_plane_pass_state()
+            && bound.rtvs.len() == self.target_views.len()
+            && bound
+                .rtvs
+                .iter()
+                .zip(&self.target_views)
+                .zip(&copies)
+                .all(|((bound, &record), copy)| bound.matches(record, copy.as_ref()))
+            && match (&bound.dsv, self.depth_view) {
+                (Some(bound), Some(record)) => bound.matches(record, depth.as_ref()),
+                (None, None) => true,
+                _ => false,
+            };
+        if !unchanged {
+            self.bind_targets(host, list, &copies, depth.as_ref());
+        }
+        #[cfg(feature = "diagnostics")]
+        for resource in self.targets.iter().copied().chain((self.depth != 0).then_some(self.depth)) {
+            crate::capture::note_target(resource as This);
+        }
+        copies.clear();
+        self.scratch.target_copies = copies;
+    }
+
+    fn bind_targets(
+        &mut self,
+        host: &crate::host::Host,
+        list: &HostList,
+        copies: &[Option<Arc<HostTexture>>],
+        depth: Option<&Arc<HostTexture>>,
+    ) {
+        self.bound_targets.list = None;
         self.targets.clear();
-        let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
+        self.bound_targets.rtvs.clear();
+        let rtvs = &mut self.scratch.rtvs;
         rtvs.clear();
-        for record in &self.target_views {
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+        for (&record, copy) in self.target_views.iter().zip(copies) {
+            self.bound_targets.rtvs.push(BoundTarget::new(record, copy.as_ref()));
+            let Some(copy) = copy else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -2545,19 +2625,17 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
-            #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(&copy.texture), record.desc().as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.bound_targets.dsv = self.depth_view.map(|record| BoundTarget::new(record, depth));
         let dsv = self.depth_view.and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let texture = &depth?.texture;
+            let desc = record.depth_desc();
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
-            #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            self.depth_state = depth_state(texture, desc.as_ref());
+            Some(host.dsv(texture, desc.as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -2569,7 +2647,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
-        self.scratch.rtvs = rtvs;
+        self.bound_targets.list = Some(list.id());
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -2660,6 +2738,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.bound_targets.list = None;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }

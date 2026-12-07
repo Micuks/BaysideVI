@@ -929,21 +929,21 @@ fn map() -> std::sync::MutexGuard<'static, Option<BTreeMap<u64, Structure>>> {
     MAP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Changes of what a top level's instance pass reads of the bottom levels in [`MAP`] (their
-/// name, card address, buffer and copy), counted under the map's lock: [`live`] makes its
-/// table again only after one.
-static BOTTOMS: AtomicU64 = AtomicU64::new(1);
+/// Changes to the bottom levels' table or holds, published under [`MAP`]'s lock.
+/// An in-place update with the same address and holds keeps the generation.
+static LIVE_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// What the instance pass reads of a bottom level, with the chunks of its span (what a top
 /// level built over it holds of its memory); `None` for a top level.
 #[allow(clippy::type_complexity)]
-fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)> {
+fn bottom(s: &Structure) -> Option<(u64, usize, Option<*const Lease>, Option<*const Range>, Option<(u64, u32, u32)>)> {
     use windows::core::Interface;
     (!s.top).then(|| {
         (
             s.gpu,
             s.resource.as_raw() as usize,
-            s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
+            s.lease.as_ref().map(Arc::as_ptr),
+            s.range.as_ref().map(Arc::as_ptr),
             s.span.as_ref().map(|p| p.chunks()),
         )
     })
@@ -956,7 +956,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        LIVE_GEN.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -964,7 +964,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        LIVE_GEN.fetch_add(1, Ordering::Release);
     }
     old
 }
@@ -1038,21 +1038,21 @@ unsafe impl Sync for Live {}
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
-/// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
+/// The last [`Live`] made and the generation it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((made_at, live)) = kept.as_ref()
+        && *made_at == LIVE_GEN.load(Ordering::Acquire)
+    {
+        return live.clone();
+    }
     let (at, table, offsets, mut buffers, leases, spans, ranges) = {
         let m = map();
-        let at = BOTTOMS.load(Ordering::Relaxed);
-        if let Some((made_at, live)) = kept.as_ref()
-            && *made_at == at
-        {
-            return live.clone();
-        }
+        let at = LIVE_GEN.load(Ordering::Relaxed);
         // Build the persistent arrays directly from the map. The old
         // intermediate tuple Vec cloned every resource and Arc, then
         // cloned the Arcs again into the arrays below.
@@ -1086,7 +1086,9 @@ fn live() -> Arc<Live> {
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
-    *kept = Some((at, live.clone()));
+    let previous = kept.replace((at, live.clone()));
+    drop(kept);
+    drop(previous);
     live
 }
 
@@ -3348,15 +3350,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
+    // With decoded inputs or rewritten instances, the barrier after those
+    // dispatches also orders the builds and position copies. Otherwise they
+    // still need a barrier for earlier UAV accesses (e.g. skinned vertices).
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    unsafe {
+        if let Some(p) = &post {
+            let before = [
+                uav_barrier(),
+                transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ];
+            l4.ResourceBarrier(&before[usize::from(!written.is_empty())..]);
+        } else if written.is_empty() {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
+    }
     l.used_pipeline("[layer: host ray-tracing builds]", None);
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3424,12 +3432,15 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
+        // The builds' UAV barrier has already run on this list. Only a
+        // transition is needed for the copies of the compacted sizes.
         // SAFETY: an open list; the buffer was written by this list's builds.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
         }
         l.keep(&post.resource);
     }
@@ -3475,8 +3486,6 @@ fn give_sizes(
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
