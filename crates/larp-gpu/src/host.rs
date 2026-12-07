@@ -2256,6 +2256,9 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// The last recorded PSO's address. The list keeps the PSO until reset,
+    /// so a later object cannot take its address.
+    last_pipeline: std::sync::atomic::AtomicUsize,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -6573,6 +6576,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
+                last_pipeline: std::sync::atomic::AtomicUsize::new(0),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -10527,6 +10531,7 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.last_pipeline.store(0, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
@@ -10999,11 +11004,17 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
+    pub(crate) fn used_pipeline(&self, name: &str, pso: Option<&ID3D12PipelineState>) {
+        let ptr = pso.map_or(0, |pso| pso.as_raw() as usize);
+        if ptr != 0 && self.last_pipeline.load(Ordering::Relaxed) == ptr {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
+        let full = !cfg!(feature = "diagnostics") && pipelines.len() >= 8 && !dred_on();
+        if !full && !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
+        self.last_pipeline.store(ptr, Ordering::Relaxed);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {

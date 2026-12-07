@@ -60,6 +60,8 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 }
 
 pub(crate) struct HostHeap {
+    /// Used by lists to identify a heap even if its address is reused.
+    pub(crate) id: usize,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
@@ -73,6 +75,7 @@ pub(crate) struct HostHeap {
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    dynamic_fixed: u32,
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
@@ -91,9 +94,13 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
-    /// Where the search for free dynamic slots starts, and which are taken
+    /// Which dynamic slots hold a resource in `kept`. The bit changes
+    /// under the slot lock, and a slot is cleared before it can be taken again.
+    /// Title slots use only `kept` and the making locks.
+    kept_any: Box<[std::sync::atomic::AtomicU64]>,
+    /// Where the search for free dynamic slots starts, and 64-bit bitset of which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -533,7 +540,9 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         let h = HostHeap {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             heap,
             cpu,
             gpu,
@@ -541,6 +550,7 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            dynamic_fixed: fixed.min(dynamic),
             sampler,
             heap_view: Default::default(),
             made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
@@ -551,10 +561,19 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept_any: (0..(dynamic as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new((0, {
+                let mut bits = vec![0u64; (dynamic as usize).div_ceil(64)];
+                for at in 0..fixed.min(dynamic) as usize {
+                    bits[at >> 6] |= 1u64 << (at & 63);
+                }
+                bits
+            })),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -1016,7 +1035,7 @@ pub(crate) mod drawstat {
 
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
-    /// [`HostHeap::release`]: the first's index.
+    /// [`HostHeap::release_batch`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
         let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
@@ -1027,27 +1046,68 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let (next, bits) = &mut *guard;
+        let dyn_len = self.dynamic as usize;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
+        let find_run = |bits: &[u64], start: usize, end: usize, need: usize| -> Option<usize> {
+            if need == 1 {
+                let mut i = start;
+                while i < end {
+                    let w = i >> 6;
+                    let off = i & 63;
+                    let avail = (!bits[w]) >> off;
+                    if avail != 0 {
+                        let cand = i + avail.trailing_zeros() as usize;
+                        if cand < end {
+                            return Some(cand);
+                        }
+                        return None;
+                    }
+                    i = (w + 1) << 6;
+                }
+                return None;
             }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
+            let mut i = start;
+            let mut run = 0usize;
+            while i < end {
+                let w = i >> 6;
+                let off = i & 63;
+                if off == 0 && i + 64 <= end {
+                    let word = bits[w];
+                    if word == 0 {
+                        run += 64;
+                        if run >= need {
+                            return Some(i + 64 - run);
+                        }
+                        i += 64;
+                        continue;
+                    }
+                    if word == u64::MAX {
+                        run = 0;
+                        i += 64;
+                        continue;
+                    }
+                }
+                if (bits[w] & (1u64 << off)) == 0 {
+                    run += 1;
+                    if run == need {
+                        return Some(i + 1 - need);
+                    }
+                } else {
+                    run = 0;
+                }
+                i += 1;
             }
-        }
+            None
+        };
+        let found = if enough {
+            let start = (*next as usize).min(dyn_len);
+            find_run(bits, start, dyn_len, n).or_else(|| find_run(bits, 0, start, n))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1064,11 +1124,13 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        for idx in first..first + n {
+            bits[idx >> 6] |= 1u64 << (idx & 63);
+        }
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        *next = ((first + n) % self.dynamic as usize) as u32;
+        *next = ((first + n) % dyn_len) as u32;
         Some(self.dynamic_base + first as u32)
     }
 
@@ -1432,33 +1494,32 @@ impl HostHeap {
         }
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.dynamic_base) else {
-            return;
-        };
+    /// Gives back dynamic slots under one lock. A new owner cannot take
+    /// a slot until the previous owner's resource has been taken out.
+    pub(crate) fn release_batch(&self, ranges: impl Iterator<Item = (u32, u32)>) {
+        use std::sync::atomic::Ordering;
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
-        drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
+        let bits = &mut guard.1;
+        let mut given = 0;
+        for (first, n) in ranges {
+            let Some(at) = first.checked_sub(self.dynamic_base) else { continue };
+            let end = at.saturating_add(n).min(self.dynamic);
+            for i in at.max(self.dynamic_fixed)..end {
+                let word = (i / 64) as usize;
+                let mask = 1u64 << (i % 64);
+                if bits[word] & mask == 0 {
+                    continue;
+                }
+                if self.kept_any[word].load(Ordering::Acquire) & mask != 0 {
+                    self.keep(self.dynamic_base + i, None);
+                }
+                bits[word] &= !mask;
+                given += 1;
             }
+        }
+        if given != 0 {
+            self.free.fetch_add(given, Ordering::Relaxed);
+            self.too_long.store(u32::MAX, Ordering::Relaxed);
         }
     }
 
@@ -1495,7 +1556,7 @@ impl HostHeap {
     /// Whether slot `index` keeps nothing itself: a slot past the title's.
     /// What a list's single slot shows is held by the list, and what
     /// another user kept in the slot went when the slot was given back
-    /// ([`HostHeap::release`]).
+    /// ([`HostHeap::release_batch`]).
     fn held_by_lists(&self, index: u32) -> bool {
         index >= self.count
     }
@@ -1534,6 +1595,19 @@ impl HostHeap {
         self.set_shift(index, 0);
     }
 
+    /// Updates the dynamic slot's bit while its lock in `kept` is held.
+    fn mark_kept(&self, index: u32, kept: bool) {
+        use std::sync::atomic::Ordering;
+        let Some(at) = index.checked_sub(self.dynamic_base).filter(|&at| at < self.dynamic) else { return };
+        let word = &self.kept_any[(at / 64) as usize];
+        let mask = 1u64 << (at % 64);
+        if kept {
+            word.fetch_or(mask, Ordering::Release);
+        } else {
+            word.fetch_and(!mask, Ordering::Release);
+        }
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         #[cfg(feature = "diagnostics")]
@@ -1541,7 +1615,10 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut *kept, resource);
+            self.mark_kept(index, kept.is_some());
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1565,6 +1642,7 @@ impl HostHeap {
                 return;
             }
             let old = kept.replace(resource.clone());
+            self.mark_kept(index, true);
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {

@@ -145,7 +145,7 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
-/// [`release_dynamic`] over its use of one.
+/// [`release_dynamic_batch`] over its use of one.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
@@ -366,15 +366,24 @@ fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]
     n[0]
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// Gives back runs of dynamic slots allocated by a list. The registry
+/// protects each live heap while it is used, and the host heap's id
+/// distinguishes it from a new heap allocated at the same address.
+pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+    for group in items.chunk_by(|a, b| a.0 == b.0) {
+        let id = group[0].0;
+        let host = heaps.iter().find_map(|&(_, _, at)| {
+            // SAFETY: registered heaps are live under the read lock.
+            let heap = unsafe { &*(at as *const Heap) };
+            heap.host.get()?.as_ref().filter(|host| host.id == id)
+        });
+        if let Some(host) = host {
+            host.release_batch(group.iter().map(|&(_, first, n)| (first, n)));
+        }
     }
 }
 
