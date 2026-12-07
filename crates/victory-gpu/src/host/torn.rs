@@ -27,9 +27,10 @@ use std::sync::atomic::AtomicU8;
 
 use super::*;
 
-/// `VICTORY_FETCH_CHECK=1`; off by default until a run has shown how often a
-/// piece is caught (the frame-rate line says so) and what the hashes cost
-/// (3-4 ms for 96 MB beside the merge, spread over the threads that land).
+/// `VICTORY_FETCH_CHECK=1`; off by default (`VICTORY_FETCH_CHECK=1` enables).
+/// Only active when `VICTORY_RELAY_COPY=1` fetches card buffers on the async
+/// copy queue concurrently with Direct-queue writes; expands partial fetches to
+/// whole 64 KiB pieces and hashes them on `victory-land` threads before merge.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1"))
@@ -300,32 +301,5 @@ mod tests {
         // Fetched whole: no more fetches than without the check.
         assert_eq!(landed(&four, &[(0, 2), (1, 2), (2, 2), (3, 2)], true), (5, 1));
         assert_eq!(landed(&four, &[(0, 2), (1, 2), (2, 2), (3, 2)], false), (5, 1));
-    }
-
-    /// What the hash costs (ignored: a measurement): pieces that just came
-    /// down, hashed alone, compared with what the CPU's side holds (as the
-    /// merge begins), and both.
-    #[test]
-    #[ignore]
-    fn hash_costs() {
-        let (bytes, held) = (vec![0x5Au8; 96 << 20], vec![0x5Au8; 96 << 20]);
-        let pieces = || bytes.chunks(64 << 10).zip(held.chunks(64 << 10));
-        let compare = |a: &[u8], b: &[u8]| a.chunks(4096).zip(b.chunks(4096)).filter(|(a, b)| a != b).count() as u32;
-        for _ in 0..5 {
-            let mut all = 0u32;
-            let mut time = |f: &dyn Fn(&[u8], &[u8]) -> u32| {
-                let t = std::time::Instant::now();
-                for (a, b) in pieces() {
-                    all ^= f(a, b);
-                }
-                t.elapsed().as_secs_f64() * 1e3
-            };
-            let (hashed, compared, both) = (
-                time(&|a, _| hash(a)),
-                time(&compare),
-                time(&|a, b| hash(a) ^ compare(a, b)),
-            );
-            println!("96 MB: hashed {hashed:.2} ms, compared {compared:.2} ms, both {both:.2} ms ({all:#x})");
-        }
     }
 }

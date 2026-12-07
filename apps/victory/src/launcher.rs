@@ -4,7 +4,12 @@
 //! each of these is this same executable with the arguments
 //! `scripts/play.ps1` gives it.
 
+mod agility;
 mod choices;
+mod last_run;
+mod overrides;
+mod pagefile;
+mod profile_dialog;
 mod window;
 
 use std::collections::BTreeMap;
@@ -19,19 +24,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use choices::Choices;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject,
 };
+use windows_sys::Win32::System::Threading::CreateMutexW;
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess, INFINITE,
     PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, FindWindowW, GetWindowThreadProcessId, IsIconic,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+};
 
 const TITLE: &str = "game_scarlett_master.exe";
+pub(super) const LAUNCHER_CLASS: &str = "ReVIctoryLauncher";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\ReVIctoryLauncherSingleInstance";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CANCELLED_CODE: u32 = 0xC000_013A;
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -243,7 +255,7 @@ fn probe_cache_sync(c: &Choices) -> Result<CacheHealth> {
         .context("no CACHE_STATUS line")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     Shaders,
     Warm,
@@ -290,23 +302,71 @@ fn read(name: &str) -> String {
     home().ok().and_then(|h| std::fs::read_to_string(h.join(name)).ok()).unwrap_or_default()
 }
 
-/// AMD's DLLs (MIT licence, as in `bin/fidelityfx-2.4.0`), so that the
-/// executable alone is enough.
-const FIDELITYFX: [(&str, &[u8]); 4] = [
-    ("LICENSE.txt", include_bytes!("../../../bin/fidelityfx-2.4.0/LICENSE.txt")),
-    (
-        "amd_fidelityfx_loader_dx12.dll",
-        include_bytes!("../../../bin/fidelityfx-2.4.0/amd_fidelityfx_loader_dx12.dll"),
-    ),
-    (
-        "amd_fidelityfx_upscaler_dx12.dll",
-        include_bytes!("../../../bin/fidelityfx-2.4.0/amd_fidelityfx_upscaler_dx12.dll"),
-    ),
-    (
-        "amd_fidelityfx_framegeneration_dx12.dll",
-        include_bytes!("../../../bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll"),
-    ),
-];
+// AMD's FidelityFX DLLs (MIT licence, `bin/fidelityfx-2.4.0`) and NVIDIA's
+// Streamline / DLSS DLLs (`bin/streamline`), zlib-compressed at build time in
+// `build.rs` so the standalone executable stays compact while working out of
+// the box on both AMD and NVIDIA GPUs.
+include!(concat!(env!("OUT_DIR"), "/bundled_dlls.rs"));
+
+fn decompress_bundled(file: &BundledFile) -> Result<Vec<u8>> {
+    let mut state = zlib_rs::Inflate::new(true, 15);
+    let mut out = vec![0u8; file.raw_len];
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        let status = state
+            .decompress(
+                &file.compressed[in_pos..],
+                &mut out[out_pos..],
+                zlib_rs::InflateFlush::NoFlush,
+            )
+            .map_err(|rc| anyhow::anyhow!("zlib error {rc:?} decompressing {}", file.name))?;
+        let next_in = state.total_in() as usize;
+        let next_out = state.total_out() as usize;
+        match status {
+            zlib_rs::Status::StreamEnd => {
+                anyhow::ensure!(
+                    next_out == file.raw_len,
+                    "size mismatch decompressing {}: got {next_out}, expected {}",
+                    file.name,
+                    file.raw_len
+                );
+                break;
+            }
+            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
+                in_pos = next_in;
+                out_pos = next_out;
+            }
+            other => {
+                anyhow::bail!("unexpected zlib status {other:?} decompressing {}", file.name);
+            }
+        }
+    }
+    anyhow::ensure!(
+        *blake3::hash(&out).as_bytes() == file.hash,
+        "checksum mismatch after decompressing {}",
+        file.name
+    );
+    Ok(out)
+}
+
+fn extract_bundled(own: &Path, files: &[BundledFile]) -> Result<()> {
+    std::fs::create_dir_all(own)?;
+    for file in files {
+        let path = own.join(file.name);
+        let up_to_date = std::fs::metadata(&path)
+            .is_ok_and(|m| m.len() == file.raw_len as u64)
+            && std::fs::read(&path).is_ok_and(|there| *blake3::hash(&there).as_bytes() == file.hash);
+        if up_to_date {
+            continue;
+        }
+        let bytes = decompress_bundled(file)?;
+        let fresh = own.join(format!("{}.new", file.name));
+        std::fs::write(&fresh, &bytes).with_context(|| format!("writing {}", fresh.display()))?;
+        std::fs::rename(&fresh, &path).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
 
 /// The folder of AMD's DLLs: one named in the environment, a `fidelityfx`
 /// folder next to us, or our own copies, written out where they are not yet.
@@ -315,20 +375,31 @@ fn fidelityfx(home: &Path) -> Result<PathBuf> {
         return Ok(named.into());
     }
     let beside = here().join("fidelityfx");
-    if beside.join(FIDELITYFX[2].0).is_file() {
+    if beside.join(FIDELITYFX[2].name).is_file() {
         return Ok(beside);
     }
     let own = home.join("fidelityfx-2.4.0");
-    std::fs::create_dir_all(&own)?;
-    for (name, bytes) in FIDELITYFX {
-        let path = own.join(name);
-        if std::fs::read(&path).is_ok_and(|there| there == bytes) {
-            continue;
-        }
-        let fresh = own.join(format!("{name}.new"));
-        std::fs::write(&fresh, bytes).with_context(|| format!("writing {}", fresh.display()))?;
-        std::fs::rename(&fresh, &path).with_context(|| format!("writing {}", path.display()))?;
+    extract_bundled(&own, &FIDELITYFX)?;
+    Ok(own)
+}
+
+/// The folder of NVIDIA's Streamline DLLs: one named in the environment,
+/// `streamline/` next to `victory.exe`, `bin/streamline` in a repo checkout,
+/// or our own copies written to `%LOCALAPPDATA%\revictory\streamline`.
+fn streamline(home: &Path) -> Result<PathBuf> {
+    if let Some(named) = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
+        return Ok(named.into());
     }
+    let beside = here().join("streamline");
+    if beside.join(STREAMLINE[0].name).is_file() {
+        return Ok(beside);
+    }
+    let repo = PathBuf::from("bin").join("streamline");
+    if repo.join(STREAMLINE[0].name).is_file() {
+        return Ok(std::path::absolute(&repo).unwrap_or(repo));
+    }
+    let own = home.join("streamline");
+    extract_bundled(&own, &STREAMLINE)?;
     Ok(own)
 }
 
@@ -339,10 +410,23 @@ fn toml_names_fidelityfx(dir: &Path) -> bool {
         .is_ok_and(|text| text.lines().any(|l| l.trim_start().starts_with("fidelityfx_dir")))
 }
 
+/// Whether a `victory.toml` in `dir` names the Streamline folder.
+fn toml_names_streamline(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("victory.toml"))
+        .is_ok_and(|text| text.lines().any(|l| l.trim_start().starts_with("streamline_dir")))
+}
+
 /// Environment for a child job: inherits non-`VICTORY_*` variables plus path
 /// variables, then applies the chosen launch settings.
 fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u64) -> Result<BTreeMap<String, (String, String)>> {
-    const PATHS: [&str; 4] = ["VICTORY_CONFIG", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR", "VICTORY_FIDELITYFX_DIR"];
+    const PATHS: [&str; 6] = [
+        "VICTORY_CONFIG",
+        "VICTORY_CACHE_DIR",
+        "VICTORY_DATA_DIR",
+        "VICTORY_FIDELITYFX_DIR",
+        "VICTORY_STREAMLINE_DIR",
+        "VICTORY_D3D12_ADAPTER",
+    ];
     let mut env = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
         let name = k.to_string_lossy().into_owned();
@@ -362,10 +446,52 @@ fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u
     if !toml_names_fidelityfx(here) {
         put("VICTORY_FIDELITYFX_DIR", fidelityfx(home)?.to_string_lossy().into_owned());
     }
+    if !toml_names_streamline(here) {
+        put("VICTORY_STREAMLINE_DIR", streamline(home)?.to_string_lossy().into_owned());
+    }
+    // Headless shader translation and pipeline warming never present frames or
+    // run DLSS; disabling Streamline/NGX init avoids 3+ seconds of wasted DLL
+    // loading per worker and prevents Streamline internal samplers from
+    // perturbing NVIDIA's static sampler ordering.
+    if job != Job::Play {
+        put("VICTORY_DLSS", "0".to_owned());
+        put("VICTORY_DLSS_FRAMEGEN", "0".to_owned());
+    }
     if c.log && job == Job::Play {
         put("VICTORY_LOG_FILE", home.join("logs").join(format!("play-{stamp}.log")).to_string_lossy().into_owned());
     }
+    if job != Job::Play {
+        env.remove("VICTORY_SAVE_PROFILE");
+        env.remove("VICTORY_OUTPUT");
+        env.remove("VICTORY_ULTRAWIDE");
+    }
     Ok(env)
+}
+
+/// Resolves the title's data folder (`<data_dir>/<TitleId:08X>`) and lists all
+/// save profiles (with `"Default"` always first, backed by legacy `saves/`).
+pub(super) fn load_save_profiles(exe: &str) -> (Option<PathBuf>, Vec<victory_hle::profiles::ProfileInfo>) {
+    let data_dir = victory_core::Config::load()
+        .map(|cfg| cfg.data_dir)
+        .or_else(|_| home().map(|h| h.join("data")));
+    let Ok(data_dir) = data_dir else {
+        return (None, Vec::new());
+    };
+    let game_exe = (!exe.trim().is_empty()).then(|| Path::new(exe.trim()));
+    let title_dir = victory_hle::profiles::resolve_title_data_dir(&data_dir, game_exe);
+    let profiles = match &title_dir {
+        Some(dir) => victory_hle::profiles::list(dir),
+        None => vec![victory_hle::profiles::ProfileInfo {
+            name: victory_hle::profiles::DEFAULT_NAME.to_owned(),
+            gamertag: victory_hle::profiles::DEFAULT_GAMERTAG.to_owned(),
+            is_default: true,
+            saves_dir: data_dir.join("saves"),
+            bytes: 0,
+            files: 0,
+            modified_secs: None,
+        }],
+    };
+    (title_dir, profiles)
 }
 
 /// Quotes one Windows command-line argument per `CommandLineToArgvW` rules.
@@ -536,6 +662,7 @@ impl Drop for JobGuard {
 /// Runs a headless shader-translation or pipeline-warming child process with
 /// piped output, streaming live `PROGRESS` lines into the launcher UI while
 /// mirroring normal output into `launcher-output.txt`.
+#[allow(clippy::too_many_arguments)] // the job's own settings, passed as they came
 fn run_with_progress(
     job: Job,
     step: usize,
@@ -660,23 +787,42 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
     });
 }
 
+/// Whether a finished run asked to start again (`victory_core::restart::AGAIN`).
+fn starts_again(code: u32) -> bool {
+    code == victory_core::restart::AGAIN as u32
+}
+
 fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result<u32> {
     let game = Path::new(&c.exe);
     let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
     let home = home()?;
     std::fs::create_dir_all(home.join("logs"))?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let here = here();
-    let env = job_env(job, c, dir, &home, &here, stamp)?;
     let log_path = home.join("logs").join("launcher-output.txt");
     if job == Job::Play {
-        let mut cmd = play_command(c, game, &env, &here)?;
-        let out = std::fs::File::create(&log_path)?;
-        cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
-        let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
         window::hide(window);
-        Ok(child.wait()?.code().unwrap_or(-1) as u32)
+        // A run asked to start again is a new run: a new stamp (its own play
+        // log) and the settings the game's menu saved meanwhile (`overlay.txt`)
+        // read again, so restarting keeps neither the old log nor the old ones.
+        let mut next: Option<Choices> = None;
+        loop {
+            let c = next.as_ref().unwrap_or(c);
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            let env = job_env(job, c, dir, &home, &here, stamp)?;
+            let mut cmd = play_command(c, game, &env, &here)?;
+            let out = std::fs::File::create(&log_path)?;
+            cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
+            let code = child.wait()?.code().unwrap_or(-1) as u32;
+            // The in-game menu's "Restart game" leaves this code: start again.
+            if !starts_again(code) {
+                return Ok(code);
+            }
+            next = Some(kept());
+        }
     } else {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        let env = job_env(job, c, dir, &home, &here, stamp)?;
         let exe = std::env::current_exe()?;
         run_with_progress(job, step, steps, &exe, &env, &here, &log_path, step > 1, window)
     }
@@ -692,9 +838,57 @@ fn keep(c: &Choices) -> Result<()> {
     Ok(())
 }
 
+/// Cached list of all unique hardware GPUs detected via DXGI (sorted by VRAM
+/// descending, so discrete GPUs appear ahead of integrated graphics).
+pub(super) fn detected_gpus() -> &'static [victory_shader::emit::host::AdapterInfo] {
+    static GPUS: std::sync::OnceLock<Vec<victory_shader::emit::host::AdapterInfo>> =
+        std::sync::OnceLock::new();
+    GPUS.get_or_init(victory_shader::emit::host::probe_all_adapters)
+}
+
+/// Cached preferred hardware GPU adapter probed via DXGI (used for auto-enabling
+/// NVIDIA compatibility mode and displaying the AMD/NVIDIA badge in the launcher).
+pub(super) fn detected_gpu() -> Option<&'static victory_shader::emit::host::AdapterInfo> {
+    static GPU: std::sync::OnceLock<Option<victory_shader::emit::host::AdapterInfo>> =
+        std::sync::OnceLock::new();
+    GPU.get_or_init(victory_shader::emit::host::probe_preferred_adapter).as_ref()
+}
+
+/// Resolves the active GPU adapter from a saved/selected adapter name (or
+/// `VICTORY_D3D12_ADAPTER`), falling back to `detected_gpu()`.
+pub(super) fn selected_gpu(adapter: &str) -> Option<victory_shader::emit::host::AdapterInfo> {
+    let want = adapter.trim();
+    if !want.is_empty() {
+        let gpus = detected_gpus();
+        if let Some(found) = gpus.iter().find(|g| g.name.eq_ignore_ascii_case(want)) {
+            return Some(found.clone());
+        }
+        let lower = want.to_ascii_lowercase();
+        if let Some(found) = gpus.iter().find(|g| g.name.to_ascii_lowercase().contains(&lower)) {
+            return Some(found.clone());
+        }
+    }
+    detected_gpu().cloned().or_else(|| detected_gpus().first().cloned())
+}
+
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
-    let mut c = Choices::read(&read("launcher.txt"), &read("overlay.txt"));
+    let own = read("launcher.txt");
+    let saved_adapter = choices::lines(&own).get("adapter").cloned().unwrap_or_default();
+    let active_gpu = selected_gpu(&saved_adapter);
+    let vendor = active_gpu.as_ref().map(|g| g.vendor);
+    let mut c = Choices::read_for(&own, &read("overlay.txt"), vendor);
+    // If the saved adapter is no longer installed (e.g. a second GPU was
+    // removed), clear `c.adapter` so we never pass a stale VICTORY_D3D12_ADAPTER
+    // that fails D3D12CreateDevice, and sync vendor-specific flags cleanly.
+    if !c.adapter.trim().is_empty()
+        && !detected_gpus().iter().any(|g| g.name.eq_ignore_ascii_case(c.adapter.trim()))
+    {
+        c.adapter.clear();
+        if let Some(gpu) = active_gpu {
+            c.apply_vendor_defaults(gpu.vendor);
+        }
+    }
     let beside = here().join(TITLE);
     if beside.is_file() {
         c.exe = beside.to_string_lossy().into_owned();
@@ -704,14 +898,91 @@ fn kept() -> Choices {
     c
 }
 
-/// Shows the launcher until it is closed.
+/// Holds the per-session named mutex for the active launcher instance.
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: mutex handle owned exclusively by this guard.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Attempts to claim the named single-instance mutex.
+/// Returns `Some(guard)` if this process is the primary launcher instance,
+/// or `None` if another launcher instance already holds the mutex.
+fn acquire_single_instance(mutex_name: &str) -> Option<SingleInstanceGuard> {
+    let name = wide(mutex_name);
+    // SAFETY: valid NUL-terminated UTF-16 mutex name; null security attributes.
+    let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        // Fail open so a strange OS mutex error never prevents launching.
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    // SAFETY: `GetLastError` immediately inspects the `CreateMutexW` result on this thread.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: duplicate handle returned by `CreateMutexW`; close before exiting.
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
+/// Finds the existing launcher window (retrying briefly if it is still starting)
+/// and restores / brings it to the foreground.
+fn focus_existing_launcher() {
+    let class = wide(LAUNCHER_CLASS);
+    let mut hwnd: HWND = std::ptr::null_mut();
+    for _ in 0..20 {
+        // SAFETY: valid NUL-terminated class name; null window title matches any title.
+        hwnd = unsafe { FindWindowW(class.as_ptr(), null()) };
+        if !hwnd.is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: `hwnd` is a top-level launcher window discovered by `FindWindowW`.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// Shows the launcher until it is closed. If another launcher instance is
+/// already open, brings that window to the front and exits.
 pub(crate) fn run() -> Result<()> {
+    let Some(_instance) = acquire_single_instance(SINGLE_INSTANCE_MUTEX) else {
+        focus_existing_launcher();
+        return Ok(());
+    };
     window::run()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_restart_code_starts_the_game_again() {
+        assert!(starts_again(victory_core::restart::AGAIN as u32));
+        assert!(!starts_again(0));
+        assert!(!starts_again(u32::MAX));
+    }
 
     #[test]
     fn quotes_windows_arguments_and_builds_env_block() {
@@ -768,5 +1039,37 @@ mod tests {
         let w = parse_progress("PROGRESS warm 1280 2000 420 860 75", Job::Warm, 2, 2).unwrap();
         assert_eq!((w.done, w.total), (1280, 2000));
         assert!(w.detail.contains("1,280 / 2,000") && w.detail.contains("420 cached") && w.detail.contains("1m 15s"));
+    }
+
+    #[test]
+    fn bundled_dlls_decompress_and_match_checksums() {
+        let mut raw_total = 0usize;
+        let mut comp_total = 0usize;
+        for f in FIDELITYFX.iter().chain(STREAMLINE.iter()) {
+            let out = decompress_bundled(f).expect("decompress bundled DLL");
+            assert_eq!(out.len(), f.raw_len, "{}", f.name);
+            assert_eq!(*blake3::hash(&out).as_bytes(), f.hash, "{}", f.name);
+            raw_total += f.raw_len;
+            comp_total += f.compressed.len();
+        }
+        assert!(comp_total < raw_total, "expected zlib compression savings: {comp_total} vs {raw_total}");
+        let dir = tempfile::tempdir().unwrap();
+        extract_bundled(dir.path(), &FIDELITYFX[..1]).unwrap();
+        // Second call hits the size+hash fast-path without re-extracting.
+        extract_bundled(dir.path(), &FIDELITYFX[..1]).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.path().join(FIDELITYFX[0].name)).unwrap().len(),
+            FIDELITYFX[0].raw_len as u64
+        );
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_holder_and_releases_on_drop() {
+        let name = format!("Local\\ReVIctoryLauncherTest_{}", std::process::id());
+        let first = acquire_single_instance(&name);
+        assert!(first.is_some(), "first acquisition should succeed");
+        assert!(acquire_single_instance(&name).is_none(), "second acquisition while held must fail");
+        drop(first);
+        assert!(acquire_single_instance(&name).is_some(), "acquisition should succeed after drop");
     }
 }

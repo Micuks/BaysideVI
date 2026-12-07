@@ -4,15 +4,23 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod discord;
 mod inspect;
 #[cfg(windows)]
 mod launcher;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod rpf_scan;
+#[cfg(windows)]
+mod phone_yt;
+#[cfg(windows)]
+mod prompts;
 mod run;
 mod shader;
 mod translate;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod uma_hooks;
 #[cfg(windows)]
 mod warm;
 
@@ -21,6 +29,125 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+/// D3D12 Agility SDK opt-in. Windows 10's in-box D3D12 runtime stops at
+/// shader model 6.5 and refuses the directly indexed descriptor heap root
+/// signature flags (6.6) every host pipeline uses. When the executable
+/// exports these two symbols, the system `d3d12.dll` loads the newer
+/// `D3D12Core.dll` from `D3D12SDKPath` (relative to this executable), so
+/// put the Agility SDK's x64 `D3D12Core.dll` (and `d3d12SDKLayers.dll`) of
+/// this version in a `D3D12` folder next to `victory.exe`. The exports are
+/// made by `build.rs`. Where the folder or a matching runtime is missing,
+/// D3D12 falls back to the in-box runtime, as before.
+#[cfg(windows)]
+mod agility {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Must equal the minor version of the `D3D12Core.dll` shipped
+    /// (Microsoft.Direct3D.D3D12 1.621.0 → 621).
+    pub(crate) const SDK_VERSION: u32 = 621;
+
+    /// Exported to `d3d12.dll`. Starts at `0` so hosts without a local
+    /// `D3D12\D3D12Core.dll` keep using the OS in-box runtime instead of
+    /// failing with `D3D12_ERROR_INVALID_REDIST` (`0x887E0003`); [`init`]
+    /// raises it to [`SDK_VERSION`] when a local `D3D12\D3D12Core.dll` exists.
+    /// `build.rs` links `d3d12.dll` with `/DELAYLOAD:d3d12.dll` so `d3d12.dll`
+    /// is not loaded until the first D3D12 call — after [`init`] has already
+    /// written [`SDK_VERSION`].
+    #[unsafe(no_mangle)]
+    #[used]
+    pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(0);
+
+    /// A `const char*` the runtime reads: the folder holding `D3D12Core.dll`.
+    #[repr(transparent)]
+    pub struct SdkPath(*const u8);
+    // SAFETY: points at an immutable, 'static, NUL-terminated byte string.
+    unsafe impl Sync for SdkPath {}
+
+    #[unsafe(no_mangle)]
+    #[used]
+    pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
+
+    /// What [`init`] found in `D3D12\` next to `victory.exe`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Local {
+        /// No `D3D12\D3D12Core.dll`: the OS in-box runtime is used.
+        Missing,
+        /// A `D3D12Core.dll` of [`SDK_VERSION`]: opted in.
+        Enabled,
+        /// A `D3D12Core.dll` of another version (`None`: no version resource
+        /// could be read; `Some((major, minor))`: the DLL's file version).
+        /// Opting in would make every device creation fail with
+        /// `D3D12_ERROR_INVALID_REDIST` (`0x887E0003`), so the OS in-box
+        /// runtime is used instead.
+        Mismatch(Option<(u16, u16)>),
+    }
+
+    /// `<exe_dir>\D3D12\D3D12Core.dll`.
+    pub fn local_dll() -> Option<PathBuf> {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("D3D12").join("D3D12Core.dll")))
+    }
+
+    /// Classifies the local `D3D12Core.dll`, if any, against `1.<SDK_VERSION>`.
+    pub fn local() -> Local {
+        match local_dll() {
+            Some(dll) if dll.is_file() => match dll_file_version(&dll) {
+                Some((1, minor)) if u32::from(minor) == SDK_VERSION => Local::Enabled,
+                other => Local::Mismatch(other),
+            },
+            _ => Local::Missing,
+        }
+    }
+
+    /// The `(major, minor)` part of a `D3D12Core.dll` file version
+    /// (`1.621.0.0` → `(1, 621)`). Agility SDK redistributables use major `1`
+    /// and a minor matching the exported [`D3D12SDKVersion`].
+    pub fn dll_file_version(path: &Path) -> Option<(u16, u16)> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated; the buffer is sized by the
+        // first call and outlives `VerQueryValueW`'s pointer into it.
+        unsafe {
+            let size = GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut());
+            if size == 0 {
+                return None;
+            }
+            let mut data = vec![0u8; size as usize];
+            if GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+                return None;
+            }
+            let root: Vec<u16> = "\\".encode_utf16().chain([0]).collect();
+            let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut len = 0u32;
+            if VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) == 0
+                || info.is_null()
+                || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+            {
+                return None;
+            }
+            let fixed = std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>());
+            (fixed.dwSignature == 0xFEEF_04BD)
+                .then_some(((fixed.dwFileVersionMS >> 16) as u16, (fixed.dwFileVersionMS & 0xFFFF) as u16))
+        }
+    }
+
+    /// Opts into the app-local Agility SDK only when `D3D12\D3D12Core.dll` is
+    /// present next to `victory.exe` and is of [`SDK_VERSION`]. Must run
+    /// before the first D3D12 call.
+    pub fn init() -> Local {
+        let local = local();
+        if local == Local::Enabled {
+            D3D12SDKVersion.store(SDK_VERSION, Ordering::Release);
+        }
+        local
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -159,6 +286,12 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (Persistent batch worker reading pipeline indices from stdin.)
+        #[arg(long, hide = true)]
+        worker: bool,
+        /// (Persist warmed PSOs into the host pipeline library on worker exit.)
+        #[arg(long, hide = true)]
+        save_library: bool,
         /// (Threads such a process makes them on.)
         #[arg(long, hide = true, default_value_t = 1)]
         threads: usize,
@@ -235,7 +368,25 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    let agility_local = agility::init();
     victory_core::logging::init("info");
+    #[cfg(windows)]
+    match agility_local {
+        agility::Local::Enabled => tracing::info!(
+            version = agility::SDK_VERSION,
+            "D3D12 Agility SDK enabled (local D3D12\\D3D12Core.dll found)"
+        ),
+        agility::Local::Mismatch(found) => tracing::warn!(
+            expected = format!("1.{}", agility::SDK_VERSION),
+            found = found.map_or_else(|| "unknown".to_owned(), |(maj, min)| format!("{maj}.{min}")),
+            "D3D12 Agility SDK NOT enabled: local D3D12\\D3D12Core.dll is the wrong version; \
+             falling back to the Windows in-box D3D12 runtime. Replace it with Agility SDK 1.{}.x \
+             (the launcher offers to do this)",
+            agility::SDK_VERSION
+        ),
+        agility::Local::Missing => {}
+    }
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
@@ -289,11 +440,11 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list, progress } => translate::precompile(paths, jobs, list, progress),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, threads, check, progress } => {
+        Command::Warm { jobs, limit, again, used, these, worker, save_library, threads, check, progress } => {
             if check {
                 warm::check_status()
             } else {
-                warm::run(jobs, limit, again, used, these, threads, progress)
+                warm::run(jobs, limit, again, used, these, worker, save_library, threads, progress)
             }
         }
         Command::Run {

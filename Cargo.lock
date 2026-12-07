@@ -843,22 +843,28 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "victory"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "memchr",
  "tempfile",
+ "thiserror",
  "tracing",
  "victory-core",
+ "victory-formats",
  "victory-game",
+ "victory-gpu",
  "victory-hle",
  "victory-loader",
  "victory-pe",
+ "victory-recomp",
+ "victory-replay",
  "victory-shader",
  "walkdir",
  "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -870,9 +876,14 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "tracing",
  "tracing-subscriber",
  "windows-sys",
 ]
+
+[[package]]
+name = "victory-dxil"
+version = "0.1.0"
 
 [[package]]
 name = "victory-formats"
@@ -912,10 +923,12 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-loader",
  "victory-pe",
+ "victory-recomp",
  "windows",
  "windows-core",
  "windows-sys",
@@ -933,6 +946,7 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-pe",
+ "windows",
  "windows-sys",
 ]
 
@@ -956,10 +970,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-recomp"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "victory-loader",
+ "windows-sys",
+]
+
+[[package]]
+name = "victory-replay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tempfile",
+ "tracing",
+ "victory-gpu",
+ "windows",
+]
+
+[[package]]
 name = "victory-shader"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "victory-dxil",
  "windows",
  "windows-sys",
  "zlib-rs",

@@ -192,8 +192,8 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
                     (v.dst, &v.src[..])
                 && let Some(left) = later.read(Reg::V(*reg)).and_then(|x| vec.get(&x))
                 && let Some(w) = later.write(Reg::S(code))
-                && let Some(l) = lane_number(lane)
-                && let Some(&sym) = left.get(l as usize)
+                && let Some(l) = lane_number(lane, wave)
+                && let Some(&sym) = left.get(l)
                 // (a lane's own value stays a lane read)
                 && !matches!(sym, Sym::Own(_))
                 && let Some(shape) = single(sym, wave)
@@ -290,12 +290,13 @@ fn combine(op: Op, a: Sym, b: Sym) -> Sym {
 }
 
 /// The lane a `v_readlane_b32` names.
-fn lane_number(op: &Operand) -> Option<u32> {
-    match *op {
+fn lane_number(op: &Operand, wave: u32) -> Option<usize> {
+    let lane = match *op {
         Operand::Const(c) => crate::resource::inline(c),
         Operand::Literal(x) => Some(x),
         _ => None,
-    }
+    }?;
+    Some((lane & (wave - 1)) as usize)
 }
 
 /// The lanes' values of the VGPRs the section writes, and its scalars.
@@ -404,12 +405,10 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             else {
                 continue;
             };
-            let l = lane_number(lane);
+            let l = lane_number(lane, wave);
             let x = lanes(src, &vec, &uni);
             if let Some(w) = inst.write(Reg::S(code)) {
-                let s = l
-                    .and_then(|l| x.get(l as usize).copied())
-                    .unwrap_or(Sym::Unknown);
+                let s = l.map(|l| x[l]).unwrap_or(Sym::Unknown);
                 uni.insert(w, s);
             }
             continue;
@@ -1101,6 +1100,27 @@ mod tests {
                 Some(&Shape::Prefix(Op::AddU, v0_in, saved, 0, false))
             );
             assert_eq!(sec.shapes.get(&v4_val), None);
+        }
+    }
+
+    #[test]
+    fn whole_wave_readlane_wraps_literal_to_lane_three() {
+        for wave64 in [false, true] {
+            let (save, mov) = if wave64 { (0x25, 0x04) } else { (0x3D, 0x03) };
+            let p = build(
+                &[
+                    sop1(4, save, 193),   // Save EXEC and enable every lane.
+                    sop1(EXEC, mov, 136), // Set EXEC to lane 3 only.
+                    vop1(1, 1, 137),      // v_mov_b32 v1, 9
+                    0xD760_0006,
+                    0x0001_FF01, // v_readlane_b32 s6, v1, 67
+                    67,
+                    sop1(EXEC, mov, 4), // Restore EXEC.
+                ],
+                wave64,
+            );
+            let read = p.blocks[0].insts[3].write(Reg::S(6)).unwrap();
+            assert_eq!(sections(&p, 0)[&0].shapes.get(&read), Some(&Shape::K(9)));
         }
     }
 

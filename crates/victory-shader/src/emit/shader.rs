@@ -25,13 +25,18 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
-/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
-/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
-/// (After VIctory 4243a96a.)
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+/// In a [`SLOT_STRIDES`] dword: a view of an integer format (`UINT` or
+/// `SINT`) — typed buffer or texture — whose loads and stores must use
+/// integer DXIL ops (`0x405`/`0x404`) rather than float (`0x409`), and
+/// whose 16-bit accesses (`_d16`) pass integer bits. (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: an unordered access view (`UAV`), so
+/// heap-indexed `image_load` / `image_get_resinfo` annotate it as
+/// `RWTexture*` (`kind | 0x1000`, `mip = undef`) rather than `Texture*`.
+pub const VIEW_UAV: u32 = 1 << 29;
 /// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
 /// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
@@ -102,6 +107,17 @@ pub fn early_depth() -> bool {
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// The root SRV `t<SLOT_MEMORY_VAS>` in [`ROOT_CBV_SPACE`] of a shader using
+/// AMD's hardware BVH ray-node intersection (`VICTORY_HW_BVH`):
+/// [`MEMORY_PAGES`] entries of two dwords holding the 64-bit host GPU virtual
+/// address of each 64 KiB page (0 when unmapped, partial, or unaligned).
+pub const SLOT_MEMORY_VAS: u8 = 252;
+/// Sentinel slot in [`super::HostShader::root_uavs`] representing AMD's D3D12
+/// shader-intrinsics magic UAV (`u0` in [`AMD_EXT_SPACE`]).
+pub const SLOT_AMD_EXT: u8 = 252;
+/// Register space of AMD's D3D12 shader-intrinsics magic UAV (`u0`), used to
+/// invoke `AmdExtD3DShaderIntrinsics_IntersectBvhNode`.
+pub const AMD_EXT_SPACE: u32 = 2_147_420_894;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -151,11 +167,15 @@ pub const USER_MESH_SPLIT: u32 = 0x107;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// Minimum-precision (`half`/`i16`) types present (`m_bLowPrecisionPresent`).
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// `ForceEarlyDepthStencil` (HLSL's `[earlydepthstencil]`): no feature bit.
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    /// Native 16-bit floating-point/integer operations (SM 6.2+, `SFI0` bit 18).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     /// Unordered views in a vertex, geometry or mesh program.
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const ROVS: u64 = 1 << 18;
@@ -304,12 +324,29 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// The shared memory the title's header gives, in dwords: what
+    /// [`crate::emit::lower::lds_bounds_on`] bounds accesses by, before the
+    /// lowering adds its own dwords (exchanges, counters) on top.
+    pub title_lds_dwords: u32,
     lds: Option<V>,
+    bvh_va_cache: Option<V>,
+    fault_slot: Option<V>,
     main: V,
     pub entry: usize,
 }
 
 impl Shader {
+    /// Returns the native SM 6.2 `half` type and sets `MIN_PRECISION | NATIVE_LOW_PRECISION`.
+    pub fn f16_ty(&mut self) -> Ty {
+        self.flags |= flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION;
+        self.m.half()
+    }
+
+    /// Returns the `i16` type (for `half <-> i16` bitcasts).
+    pub fn i16_ty(&mut self) -> Ty {
+        self.m.int(16)
+    }
+
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
         let void = m.void();
@@ -358,7 +395,10 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
+            bvh_va_cache: None,
+            fault_slot: None,
             main,
             entry,
         }
@@ -374,6 +414,55 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    /// Per-lane 1-entry 64 KiB page-VA cache `[cached_page, cached_va_lo, cached_va_hi]`
+    /// in address space 0, created lazily on first `bvh_hw()` call and initialized
+    /// at the start of `self.entry` to `[0xFFFF_FFFF, 0, 0]`.
+    pub fn bvh_va_cache(&mut self) -> V {
+        if let Some(g) = self.bvh_va_cache {
+            return g;
+        }
+        let arr = self.m.array(3, self.t.i32);
+        let undef = self.m.undef(arr);
+        let g = self.m.private_global("bvh_va_cache", undef);
+        let e = self.entry;
+        let mark = self.m.block_len(e);
+        let (k0, k1, k2) = (self.m.i32(0), self.m.i32(1), self.m.i32(2));
+        let sentinel = self.m.i32(0xFFFF_FFFF);
+        let p0 = self.m.element(e, g, k0);
+        self.m.store(e, p0, sentinel);
+        let p1 = self.m.element(e, g, k1);
+        self.m.store(e, p1, k0);
+        let p2 = self.m.element(e, g, k2);
+        self.m.store(e, p2, k0);
+        self.m.prepend_from(e, mark);
+        self.bvh_va_cache = Some(g);
+        g
+    }
+
+    /// Per-lane deferred memory-fault page slot `[page]` in address space 0,
+    /// created lazily on the first memory/BVH fault check and initialized to
+    /// `0` at the start of `self.entry` (`0` = no unmapped non-zero page hit).
+    pub fn fault_slot(&mut self) -> V {
+        if let Some(g) = self.fault_slot {
+            return g;
+        }
+        let arr = self.m.array(1, self.t.i32);
+        let undef = self.m.undef(arr);
+        let g = self.m.private_global("fault_page", undef);
+        let e = self.entry;
+        let mark = self.m.block_len(e);
+        let zero = self.m.i32(0);
+        let p0 = self.m.element(e, g, zero);
+        self.m.store(e, p0, zero);
+        self.m.prepend_from(e, mark);
+        self.fault_slot = Some(g);
+        g
+    }
+
+    pub fn fault_slot_if_any(&self) -> Option<V> {
+        self.fault_slot
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
@@ -491,6 +580,32 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// The handle of AMD's shader-intrinsics magic UAV (`u0` in
+    /// [`AMD_EXT_SPACE`]), made in the entry block and recorded under
+    /// [`SLOT_AMD_EXT`] in `root_uavs`.
+    pub fn amd_ext_handle(&mut self) -> V {
+        if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == SLOT_AMD_EXT) {
+            return h;
+        }
+        let r = self.m.i32(0);
+        let bind = [r, r, self.m.i32(AMD_EXT_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.root_uavs.push((SLOT_AMD_EXT, h));
         h
     }
 
@@ -630,6 +745,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.fast_math = super::fast_math();
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
@@ -640,11 +756,21 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION, used.low_precision),
             ] {
                 if !used {
                     self.flags &= !flag;
                 }
             }
+        }
+        // Mark the SV_Position def-use chain `!dx.precise` (with fast-math
+        // flags stripped) on vertex/geometry/mesh shaders so separate passes
+        // (such as AlphaPrepass + AlphaTransmission with `DepthFunc = EQUAL`)
+        // compute bit-identical clip positions across host driver compiles.
+        if !self.pixel
+            && let Some(pos_id) = self.outputs.iter().position(|e| e.kind == 3)
+        {
+            self.m.mark_precise_output(pos_id as u32);
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
@@ -758,6 +884,11 @@ impl Shader {
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                    let (space, reg) = if slot == SLOT_AMD_EXT {
+                        (AMD_EXT_SPACE, 0)
+                    } else {
+                        (ROOT_CBV_SPACE, u32::from(slot))
+                    };
                     // Id, variable, name, space, lower bound, range size,
                     // shape (11: raw buffer), globally coherent, counter,
                     // rasterizer ordered, no extra properties.
@@ -765,8 +896,8 @@ impl Shader {
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, reg)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(no),
@@ -777,8 +908,8 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space,
+                        register: reg,
                         dxil_kind: 11,
                     });
                 }
@@ -957,6 +1088,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.f32_denorm = super::f32_denorm();
+        // Bypass empty edges after optimisation and before the writer folds latches.
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -992,6 +1128,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
@@ -1084,4 +1223,31 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+/// `RootType::Other` code of a user-data dword the host sets at a draw with a pixel program
+/// translated for the console's sample mask ([`super::with_pixel_mask`]): bit `i` is set when
+/// pixel `i` of each 2x2 quad is drawn, `i` = `x & 1 | (y & 1) << 1` in render-target pixels
+/// ([`quad_place`]). The console's `OMSetSampleMaskX` gives each pixel of the quad 16 sample bits;
+/// a host target of one sample keeps the pixel whose sample 0 bit is set ([`quad_pixels`]). The
+/// metadata's `slot` and `dword` are 0. (0x108 in trustno1-coder/VIctory-NVIDIA, where it was
+/// free; here it is [`USER_PACK_Y`].)
+pub const USER_PIXEL_MASK: u32 = 0x10a;
+
+/// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
+/// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits
+/// `16 * i` to `16 * i + 15` (as RDNA's `PA_SC_AA_MASK_X0Y0_X1Y0` and `_X0Y1_X1Y1` hold them, in
+/// that order: the fork's reading, not checked against a capture of the title). `None` when it
+/// keeps all four pixels: a draw without a mask, for the host. Pure.
+pub fn quad_pixels(mask: u64) -> Option<u32> {
+    let pixels = (0..4).fold(0u32, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+    (pixels != 0xf).then_some(pixels)
+}
+
+/// The place in its 2x2 quad of the pixel at render-target pixel `(x, y)`, as the masked pixel
+/// program finds it from `SV_Position` (whose x and y are the pixel's centre, `x + 0.5`): the
+/// bit of [`USER_PIXEL_MASK`] that keeps it. Pure: what the translated program computes, for
+/// testing.
+pub fn quad_place(x: f32, y: f32) -> u32 {
+    (x as u32 & 1) | (y as u32 & 1) << 1
 }

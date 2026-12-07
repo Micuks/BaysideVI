@@ -20,6 +20,19 @@
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
+//!
+//! Two things keep a budgeted drop from losing work for good, ported from
+//! gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later):
+//!
+//! - A pipeline whose loss lasts ([`Pending::lasting`]: a dispatch's results
+//!   or a one-time decoration/LUT draw's targets, read by later passes and
+//!   frames) is never budget-dropped: it gets the frame's budget and then a
+//!   bounded lasting wait past it ([`wait_lasting`]). On by default.
+//! - A pipeline that a budgeted wait has already dropped once waits past the
+//!   budget on its next ask ([`wait_keep_once`],
+//!   `VICTORY_PIPELINE_KEEP_ONCE_MS`), so a one-time draw the lasting list
+//!   does not know can only be lost once. Off by default: a driver's compile
+//!   can take many seconds and the wait holds the title's thread.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -41,6 +54,18 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// The frame a draw or dispatch first asked for it ([`ready`]); `u64::MAX`
+    /// before that. The lasting wait past the frame's budget is given only in
+    /// that frame ([`wait_lasting`]): a program the title runs every frame asks
+    /// again in the next one and loses one frame's output; one it runs once has
+    /// no next frame.
+    asked: AtomicU64,
+    /// A wait within a frame's budget already dropped a draw or dispatch with
+    /// this pipeline: on its next ask it waits past the budget when
+    /// `VICTORY_PIPELINE_KEEP_ONCE_MS` is set ([`wait_keep_once`]), so a
+    /// one-time draw unknown to [`Pending::lasting`] can only be lost once per
+    /// pipeline, not forever (#335).
+    dropped_once: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
 }
@@ -57,17 +82,31 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // A masked twin (`Shader::masked`) has the title shader's hash: its form tells them
+            // apart (the plain key stays as it was).
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
+
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let made = OnceLock::new();
+        if let Some(why) = left_out(&shaders) {
+            tracing::info!(shaders = ?shaders, why, "host pipeline left out");
+            let _ = made.set(None);
+        }
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            made: OnceLock::new(),
+            made,
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            asked: AtomicU64::new(u64::MAX),
+            dropped_once: AtomicBool::new(false),
         }
     }
 
@@ -75,11 +114,27 @@ impl Pending {
         &self.key
     }
 
+    fn computes(&self) -> bool {
+        self.graphics.is_none()
+    }
+
+    /// Whether what a draw or dispatch with it would have written can be lost
+    /// for good when it is dropped ([`wait_lasting`]): a dispatch's results are
+    /// read by later passes and frames, and the title's one-time decoration
+    /// bake and LUT integration draws write targets read for the rest of the
+    /// run (black skin, crushed interiors, broken hair lighting).
+    ///
+    /// Ported from gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later).
+    fn lasting(&self) -> bool {
+        !self.shaders.is_empty() && lasting(self.computes(), self.shaders.iter().map(|s| s.hash.as_str()))
+    }
+
     fn make(&self) {
         // Not through `OnceLock::get_or_init`: a worker the driver's compiler
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
+            let _ = super::library::take_last_backed();
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
@@ -91,13 +146,95 @@ impl Pending {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
-            let _ = self.made.set(made);
+            let backed_on_disk = super::library::take_last_backed();
+            if made.is_some()
+                && should_release_unasked(self.computes(), self.screen, release_unasked_on(), backed_on_disk)
+            {
+                let (released, freed_slow) = {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    try_release_unasked(self, &mut queue)
+                };
+                if freed_slow {
+                    AVAILABLE.notify_all();
+                }
+                if released {
+                    RELEASED_UNASKED.fetch_add(1, Ordering::Relaxed);
+                    // Drop the live `ID3D12PipelineState` immediately on this
+                    // worker thread; its compiled driver blob is already in the
+                    // disk-backed `ID3D12PipelineLibrary` and will reload in
+                    // ~0.3-1 ms if a draw ever asks for it.
+                    drop(made);
+                } else {
+                    let _ = self.made.set(made);
+                    KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                if made.is_some() {
+                    if self.computes() {
+                        KEPT_COMPUTE.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let _ = self.made.set(made);
+            }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
 }
+
+/// Whether a pipeline made of these shaders loses work for good when a draw
+/// or dispatch with it is dropped for the frame's budget
+/// ([`Pending::lasting`]): a compute pipeline (its dispatches' results are
+/// read by later passes and frames are all kept) or one whose draws write
+/// one-time targets ([`crate::draw::BAKE_PIXEL_SHADERS`]).
+///
+/// Ported from gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later).
+fn lasting<'a>(computes: bool, hashes: impl Iterator<Item = &'a str>) -> bool {
+    computes || hashes.into_iter().any(|hash| crate::draw::BAKE_PIXEL_SHADERS.contains(&hash))
+}
+
+/// Whether pre-warmed graphics pipelines that no draw has asked for yet are
+/// dropped immediately after their compiled blob lands in the disk-backed
+/// `ID3D12PipelineLibrary`. Auto-enabled only on RAM-constrained hosts
+/// (`limited_host_ram()`); on 32+ GB desktops pre-warmed PSOs stay resident to
+/// avoid mid-drive reload stalls (`VICTORY_PSO_RELEASE_UNASKED=1`/`0` overrides).
+fn release_unasked_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_PSO_RELEASE_UNASKED") {
+        Some(v) => v != "0",
+        None => crate::residency::limited_host_ram(),
+    })
+}
+
+fn should_release_unasked(computes: bool, screen: bool, release_on: bool, backed_on_disk: bool) -> bool {
+    release_on && backed_on_disk && !computes && !screen
+}
+
+/// Under `QUEUE.lock()`, decides whether `p` is still unasked and, if so,
+/// resets its queue state so a future draw re-queues it from the disk library.
+/// Returns `(released, freed_slow_slot)`.
+fn try_release_unasked(p: &Pending, queue: &mut Queue) -> (bool, bool) {
+    if p.used.load(Ordering::Acquire) {
+        return (false, false);
+    }
+    p.queue_state.store(NOT_QUEUED, Ordering::Release);
+    let freed_slow = if p.was_slow.swap(false, Ordering::AcqRel) {
+        queue.slow_now = queue.slow_now.saturating_sub(1);
+        true
+    } else {
+        false
+    };
+    (true, freed_slow)
+}
+
+/// Pre-warmed graphics PSOs dropped right after landing in the pipeline library,
+/// graphics/screen PSOs kept resident for draws, and compute PSOs kept resident.
+static RELEASED_UNASKED: AtomicU64 = AtomicU64::new(0);
+static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
+static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
@@ -317,6 +454,7 @@ fn lost(slot: usize) {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+    TOTAL_DONE.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         drained();
     }
@@ -378,25 +516,126 @@ fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
 
+/// `VICTORY_PIPELINE_KEEP_ONCE_MS`: how long a pipeline that already lost a
+/// draw or dispatch to a frame's budget may be waited for on its next ask,
+/// past the budget (0 or unset: off, as before; the default). Off by default:
+/// a pipeline the lasting list does not know can take a driver many seconds,
+/// and waiting for it holds the title's thread.
+fn parse_keep_once(raw: Option<&str>) -> Option<Duration> {
+    let millis = raw?.trim().parse::<u64>().ok()?;
+    (millis > 0).then(|| Duration::from_millis(millis))
+}
+
+fn keep_once() -> Option<Duration> {
+    static ONCE: OnceLock<Option<Duration>> = OnceLock::new();
+    *ONCE.get_or_init(|| {
+        let budget = parse_keep_once(std::env::var("VICTORY_PIPELINE_KEEP_ONCE_MS").ok().as_deref());
+        if let Some(budget) = budget {
+            tracing::info!(
+                budget_ms = budget.as_millis() as u64,
+                "pipelines: one already dropped by a frame's budget waits past it on its next ask (VICTORY_PIPELINE_KEEP_ONCE_MS)"
+            );
+        }
+        budget
+    })
+}
+
+/// What a first use of a pipeline not made yet does ([`ready`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstUseWait {
+    /// Within the frame's budget ([`wait`]); past it the draw or dispatch is
+    /// dropped, as before.
+    Budgeted,
+    /// The frame's budget, then a bounded wait past it ([`wait_lasting`]):
+    /// what its draws or dispatches write would be lost for good.
+    Lasting,
+    /// One bounded wait past the budget ([`wait_keep_once`]): a budgeted wait
+    /// already dropped a draw or dispatch with this pipeline once.
+    KeepOnce,
+}
+
+/// What a first use waits: a lasting pipeline is never budget-dropped (#335);
+/// one a budgeted wait already dropped once waits past the budget on its next
+/// ask when `keep_once` is set (off by default); the rest wait within the
+/// budget.
+///
+/// Ported from gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later).
+fn first_use_wait(lasting: bool, dropped_once: bool, keep_once: bool) -> FirstUseWait {
+    if lasting {
+        FirstUseWait::Lasting
+    } else if keep_once && dropped_once {
+        FirstUseWait::KeepOnce
+    } else {
+        FirstUseWait::Budgeted
+    }
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Monotonic count of pipelines queued for background compilation.
+static TOTAL_QUEUED: AtomicU64 = AtomicU64::new(0);
+/// Monotonic count of background pipeline compiles completed (succeeded, skipped, or lost).
+static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Live background compile progress counters: `(waiting, total_queued, total_done)`.
+pub(crate) fn progress() -> (u64, u64, u64) {
+    (
+        WAITING.load(Ordering::Relaxed),
+        TOTAL_QUEUED.load(Ordering::Relaxed),
+        TOTAL_DONE.load(Ordering::Relaxed),
+    )
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
+/// queues it on first use. A losing budgeted drop never takes one-time work
+/// that cannot be made again ([`first_use_wait`], #335).
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    // A still-pending pipeline was requested by the title too. Prewarm it
-    // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
+    // Fast path: already resident (zero locks; one relaxed load once `used` is set).
+    if let Some(made) = p.made.get() {
+        if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+            super::library::note_used(&p.key);
+        }
+        return made.as_ref();
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
+    // Cold path: `start(p, REQUESTED)` sets `p.used` and checks `p.queue_state`
+    // under `QUEUE.lock()`, serializing against `try_release_unasked` so a
+    // pre-warmed PSO can never be dropped while a draw skips re-queuing it.
+    let frame = crate::frame::current();
+    // The lasting wait past the budget is for the frame it was first asked in
+    // ([`wait_lasting`]): a pipeline asked for again in the next frame loses one
+    // frame's output instead.
+    let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked
+            .compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+    start(p, REQUESTED);
+    let lasting = p.lasting();
+    match first_use_wait(lasting, p.dropped_once.load(Ordering::Relaxed), keep_once().is_some()) {
+        FirstUseWait::Budgeted => {
+            wait(p, frame);
+            if p.made.get().is_none() {
+                // This pipeline has now lost one draw or dispatch to a frame's
+                // budget: with `VICTORY_PIPELINE_KEEP_ONCE_MS` set, its next
+                // ask waits in full for it (below), so a one-time draw unknown
+                // to [`Pending::lasting`] is lost once at most, not forever
+                // (#335).
+                p.dropped_once.store(true, Ordering::Relaxed);
+            }
+        }
+        FirstUseWait::Lasting => {
+            // The frame's budget first (a quick one is made at once, as
+            // before); past it, the lasting wait.
+            wait(p, frame);
+            if p.made.get().is_none() && first_ask {
+                wait_lasting(p, frame);
+            }
+        }
+        FirstUseWait::KeepOnce => wait_keep_once(p, frame),
     }
     p.made.get()?.as_ref()
 }
@@ -404,6 +643,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    p.used.store(true, Ordering::Release);
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -411,10 +651,57 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
+}
+
+/// Shader hashes whose pipelines are left out in every build
+/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`; unset/empty on AMD, set under
+/// `-Nvidia` to skip face relocation `02384a60fda6f2d0` and heat-haze
+/// `731a39171b568298` which produces dark/warped silhouette blocks with DLSS).
+fn parse_leave_out(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| parse_leave_out(&std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default()))
+}
+
+/// Tiled volumetric water lighting (`water_shading:CS_TransmissionVolumetrics_Tiled`
+/// and `_Tiled_LocalLights`): single-wave64 compute shaders that only lower
+/// via wave-wide fallback on 32-lane NVIDIA hosts, leaving dark rectangular
+/// tile blocks along shores, around boats, and under bridges while costing
+/// significant GPU time. Left out under `VICTORY_NVIDIA` on Wave32 hosts
+/// unless `VICTORY_WATER_LIGHT=1` is explicitly set; AMD is untouched.
+const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
+
+fn water_light_left_out_for(nvidia_mode: bool, max_wave: u32, force_on: bool, hash: &str) -> bool {
+    nvidia_mode && max_wave == 32 && !force_on && WATER_LIGHT.contains(&hash)
+}
+
+fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static FORCE_ON: OnceLock<bool> = OnceLock::new();
+    let force_on = *FORCE_ON.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"));
+    let nvidia = victory_shader::emit::nvidia_mode();
+    let max_wave = victory_shader::emit::host_settings()[0];
+    shaders.iter().any(|s| water_light_left_out_for(nvidia, max_wave, force_on, s.hash.as_str()))
+}
+
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    let listed = leave_out();
+    if !listed.is_empty() && shaders.iter().any(|s| listed.contains(&s.hash)) {
+        return Some("named in VICTORY_LEAVE_OUT");
+    }
+    if water_light_left_out(shaders) {
+        return Some("water tiled light on NVIDIA wave32 (dark tile blocks; VICTORY_WATER_LIGHT=1 runs it)");
+    }
+    None
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -428,6 +715,37 @@ pub(crate) fn early(p: &Arc<Pending>) {
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
+}
+
+/// Claims what remains of `frame`'s wait `budget` from `spent`.
+/// A stale frame number (`frame < spent.0`) gets nothing instead of resetting
+/// the newer frame's budget to be spent again.
+fn take_frame_budget(spent: &mut (u64, Duration), frame: u64, budget: Duration, shared: bool) -> Duration {
+    if spent.0 != u64::MAX && frame < spent.0 {
+        return Duration::ZERO;
+    }
+    if spent.0 == u64::MAX || frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1);
+    if shared {
+        spent.1 += left;
+    }
+    left
+}
+
+/// Waits until `p` is made or `left` has passed.
+fn until_made(p: &Pending, left: Duration) {
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = left.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -444,30 +762,14 @@ fn wait(p: &Pending, frame: u64) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
-            spent.1 += left;
-        }
-        left
+        take_frame_budget(&mut spent, frame, budget, shared)
     };
     if left.is_zero() {
         return;
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
+    until_made(p, left);
     let waited = started.elapsed().min(left);
     waiting.end();
     if screen && waited > Duration::from_millis(500) {
@@ -494,6 +796,149 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+}
+
+/// What all of a frame's lasting waits past its budget may take
+/// ([`wait_lasting`]). Below the title's 30 s watchdog, as [`screen_budget`].
+const LASTING_FRAME: Duration = Duration::from_secs(4);
+
+/// A lasting wait takes a quarter of the time that passes past the budget,
+/// up to this, as a bank: later one-time work (a character baked as it streams
+/// in) still finds some, and no frame is held for more than a quarter of any
+/// long stretch.
+const LASTING_BANK: Duration = Duration::from_secs(8);
+
+/// The frame `frame_spent` is of, what its lasting waits took of the frame's
+/// [`LASTING_FRAME`], and what is banked and when that was last counted.
+struct LastingSpent {
+    frame: u64,
+    frame_spent: Duration,
+    bank: Option<(Duration, Instant)>,
+}
+
+impl LastingSpent {
+    const fn new() -> LastingSpent {
+        LastingSpent { frame: u64::MAX, frame_spent: Duration::ZERO, bank: None }
+    }
+}
+
+/// The bank available after `since`: a quarter of the time that passed, up to
+/// [`LASTING_BANK`].
+fn lasting_room(banked: Duration, since: Duration) -> Duration {
+    (banked + since / 4).min(LASTING_BANK)
+}
+
+/// Claims what a lasting wait of `frame` may take of `spent`, and takes it.
+/// Ported from gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later).
+fn take_lasting_budget(spent: &mut LastingSpent, frame: u64, now: Instant) -> Duration {
+    if spent.frame != frame {
+        (spent.frame, spent.frame_spent) = (frame, Duration::ZERO);
+    }
+    let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
+    let room = lasting_room(banked, now.saturating_duration_since(at));
+    spent.bank = Some((room, now));
+    let left = LASTING_FRAME.saturating_sub(spent.frame_spent).min(room);
+    spent.frame_spent += left;
+    if let Some((banked, _)) = spent.bank.as_mut() {
+        *banked = banked.saturating_sub(left);
+    }
+    left
+}
+
+/// Gives back what a lasting wait of `frame` did not use of `left`.
+fn give_back_lasting(spent: &mut LastingSpent, frame: u64, left: Duration, waited: Duration) {
+    if spent.frame == frame {
+        spent.frame_spent = spent.frame_spent.saturating_sub(left - waited);
+    }
+    if let Some((banked, _)) = spent.bank.as_mut() {
+        *banked = (*banked + (left - waited)).min(LASTING_BANK);
+    }
+}
+
+/// Lasting waits that ended with the pipeline made, those that did not, and
+/// their milliseconds.
+static LASTING_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Waits for `p` past the frame's budget ([`wait`]) when what its draw or
+/// dispatch writes would be lost for good ([`Pending::lasting`]): up to
+/// [`LASTING_FRAME`] for all of a frame's such waits together, and what is
+/// banked ([`LASTING_BANK`]), so no frame is held anywhere near the title's
+/// watchdog.
+///
+/// Ported from gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later). LARP
+/// makes a graphics pipeline on the waiting thread here ([`Pending::make`]
+/// equivalent); ours leaves that to the workers and only puts `p` ahead of the
+/// queue they take from ([`Queue::bump`]).
+fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+    let waiting = crate::timeline::span("pipeline: one-time pipeline waits past the frame's budget");
+    static SPENT: Mutex<LastingSpent> = Mutex::new(LastingSpent::new());
+    let left = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        take_lasting_budget(&mut spent, frame, Instant::now())
+    };
+    if left.is_zero() {
+        waiting.end();
+        return;
+    }
+    bump(p);
+    let started = Instant::now();
+    until_made(p, left);
+    let waited = started.elapsed().min(left);
+    waiting.end();
+    {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        give_back_lasting(&mut spent, frame, left, waited);
+    }
+    let kept = p.made.get().is_some();
+    LASTING_WAITS[0].fetch_add(u64::from(kept), Ordering::Relaxed);
+    LASTING_WAITS[1].fetch_add(u64::from(!kept), Ordering::Relaxed);
+    LASTING_WAITS[2].fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::debug!(
+            frame,
+            ms = waited.as_millis() as u64,
+            kept,
+            "pipeline: a draw or dispatch whose loss would last waited for it past the frame's budget (the first)"
+        );
+    });
+}
+
+/// Waits for `p` past the frame's budget when a budgeted wait already dropped a
+/// draw or dispatch with it ([`FirstUseWait::KeepOnce`]), bounded by
+/// `VICTORY_PIPELINE_KEEP_ONCE_MS` (off by default).
+///
+/// Ported from gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later), which
+/// waits in full where the title's watchdog is fed; ours bounds the wait, as a
+/// driver's compile can take many seconds.
+fn wait_keep_once(p: &Arc<Pending>, frame: u64) {
+    let Some(budget) = keep_once() else { return };
+    // The frame the budget belongs to, and what was waited of it (or is taken
+    // by a thread waiting now).
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let shared = shared_budget();
+    let left = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        take_frame_budget(&mut spent, frame, budget, shared)
+    };
+    if left.is_zero() {
+        return;
+    }
+    let waiting = crate::timeline::span("pipeline: a one-time pipeline kept after a budgeted drop");
+    let started = Instant::now();
+    until_made(p, left);
+    let waited = started.elapsed().min(left);
+    waiting.end();
+    {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 == frame {
+            if shared {
+                spent.1 = spent.1.saturating_sub(left - waited);
+            } else {
+                spent.1 += waited;
+            }
+        }
+    }
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -567,6 +1012,24 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// Puts `p`, asked for and not taken by a worker yet, at the front of the
+    /// queue a worker takes from: a lasting wait would otherwise be spent
+    /// behind the hundreds of pipelines the title asked for before it
+    /// ([`wait_lasting`]). Its earlier place in the queue is dropped: a second
+    /// entry would let two workers take it and make it twice.
+    fn bump(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+            return;
+        }
+        let list = if p.screen && screens_first() {
+            &mut self.screen
+        } else {
+            &mut self.requested
+        };
+        list.retain(|queued| !Arc::ptr_eq(queued, p));
+        list.push_front(p.clone());
+    }
+
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
@@ -592,36 +1055,72 @@ impl Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
+/// Puts `p` at the front of the queue a worker takes from ([`Queue::bump`]).
+fn bump(p: &Arc<Pending>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.bump(p);
+    AVAILABLE.notify_all();
+}
+
 /// Start or promote work for a draw without waiting behind the entire early
-/// list. Queue changes and worker claims happen under the same lock.
+/// list. Queue changes, `used` promotion for `REQUESTED`, and worker claims
+/// happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if priority == EARLY && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel) {
+            super::library::note_used(&p.key);
+        }
+        if p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED {
             p.make();
         }
         return;
     }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
-        if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    let first_use = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let first_use = priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel);
+        if p.made.get().is_none()
+            && let Some(new) = queue.push(p, priority)
+        {
+            if new {
+                TOTAL_QUEUED.fetch_add(1, Ordering::Relaxed);
+                PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            }
+            // (One woken could be a worker that takes passes over the screen
+            // alone: it would leave the pipeline to nobody.)
+            AVAILABLE.notify_all();
         }
-        // (One woken could be a worker that takes passes over the screen
-        // alone: it would leave the pipeline to nobody.)
-        AVAILABLE.notify_all();
+        first_use
+    };
+    if first_use {
+        super::library::note_used(&p.key);
     }
 }
 
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
+/// Effective concurrency limit for `slow` early pipelines. On NVIDIA
+/// (`VICTORY_NVIDIA`), once a persisted pipeline library blob is loaded,
+/// entries in `slow-pipelines.txt` are cached library loads rather than cold
+/// multi-second compiles, so lifting the quarter-worker cap once `early` is
+/// empty lets all workers finish startup 4x faster instead of idling 75% of
+/// the pool. Unchanged when `VICTORY_NVIDIA` is off or on a cold cache.
+fn effective_slow_limit(base_limit: usize, _nvidia_mode: bool, has_loaded_blob: bool) -> usize {
+    if has_loaded_blob { usize::MAX } else { base_limit }
+}
+
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let limit = effective_slow_limit(
+            slow_limit(),
+            victory_shader::emit::nvidia_mode(),
+            super::library::has_loaded_blob(),
+        );
+        if let Some(p) = queue.pop(screens_only, limit) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -687,11 +1186,12 @@ fn spawn_worker(screens_only: bool) -> bool {
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
-                if p.was_slow.load(Ordering::Relaxed) {
+                if p.was_slow.swap(false, Ordering::AcqRel) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.slow_now -= 1;
+                    queue.slow_now = queue.slow_now.saturating_sub(1);
                     AVAILABLE.notify_all();
                 }
+                TOTAL_DONE.fetch_add(1, Ordering::Relaxed);
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {
@@ -719,6 +1219,12 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            released_unasked = RELEASED_UNASKED.load(Ordering::Relaxed),
+            kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            lasting_waits_kept = LASTING_WAITS[0].load(Ordering::Relaxed),
+            lasting_waits_lost = LASTING_WAITS[1].load(Ordering::Relaxed),
+            lasting_wait_ms = LASTING_WAITS[2].load(Ordering::Relaxed),
             "host pipelines all made"
         );
         tracing::info!("{}", super::library::paths_line());
@@ -747,7 +1253,8 @@ mod tests {
         assert!(ready(&p).is_none());
         assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         let started = Instant::now();
-        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
+        // A loaded runner may take seconds to hand the work to a worker.
+        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(60) {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
@@ -838,5 +1345,200 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn stale_frame_does_not_reset_wait_budget() {
+        let budget = Duration::from_millis(500);
+        let mut spent = (u64::MAX, Duration::ZERO);
+        assert_eq!(take_frame_budget(&mut spent, 10, budget, true), budget);
+        assert_eq!(spent, (10, budget));
+        // An older frame arriving late gets nothing and leaves frame 10 intact.
+        assert_eq!(take_frame_budget(&mut spent, 9, budget, true), Duration::ZERO);
+        assert_eq!(spent, (10, budget));
+        assert_eq!(take_frame_budget(&mut spent, 10, budget, true), Duration::ZERO);
+        // Advancing to frame 11 grants a fresh budget.
+        assert_eq!(take_frame_budget(&mut spent, 11, budget, true), budget);
+        assert_eq!(spent, (11, budget));
+    }
+
+    #[test]
+    fn loaded_blob_lifts_slow_worker_cap_for_all_vendors() {
+        assert_eq!(effective_slow_limit(4, false, true), usize::MAX);
+        assert_eq!(effective_slow_limit(4, false, false), 4);
+        assert_eq!(effective_slow_limit(4, true, false), 4);
+        assert_eq!(effective_slow_limit(4, true, true), usize::MAX);
+    }
+
+    #[test]
+    fn water_light_and_leave_out_stay_gated_to_nvidia_wave32() {
+        assert!(!water_light_left_out_for(false, 32, false, "5dc3b25986622949"));
+        assert!(!water_light_left_out_for(true, 64, false, "5dc3b25986622949"));
+        assert!(!water_light_left_out_for(true, 32, true, "5dc3b25986622949"));
+        assert!(water_light_left_out_for(true, 32, false, "5dc3b25986622949"));
+        assert!(water_light_left_out_for(true, 32, false, "6f225b641c5b0708"));
+        assert!(!water_light_left_out_for(true, 32, false, "731a39171b568298"));
+        assert_eq!(
+            parse_leave_out("02384a60fda6f2d0, 731A39171B568298, invalid, short"),
+            vec!["02384a60fda6f2d0".to_owned(), "731a39171b568298".to_owned()]
+        );
+    }
+
+    #[test]
+    fn unasked_release_policy_keeps_compute_screen_and_unbacked_pipelines() {
+        // Pre-warmed non-screen graphics PSO backed on disk: eligible for release.
+        assert!(should_release_unasked(false, false, true, true));
+        // Compute pipelines stay resident.
+        assert!(!should_release_unasked(true, false, true, true));
+        // Screen-pass graphics pipelines stay resident.
+        assert!(!should_release_unasked(false, true, true, true));
+        // Disabled switch keeps everything resident.
+        assert!(!should_release_unasked(false, false, false, true));
+        // Unbacked compile (cache disabled or StorePipeline failed) stays resident.
+        assert!(!should_release_unasked(false, false, true, false));
+    }
+
+    #[test]
+    fn releasing_unasked_resets_queue_and_slow_slot_for_later_draw() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
+        let popped = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&popped, &p));
+        assert_eq!(queue.slow_now, 1);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+
+        // Unasked worker finishes: resets queue_state and releases the slow slot.
+        assert_eq!(try_release_unasked(&p, &mut queue), (true, true));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(queue.slow_now, 0);
+        assert!(!p.was_slow.load(Ordering::Relaxed));
+
+        // A later draw marks it used and re-queues it as REQUESTED cleanly.
+        assert!(!p.used.swap(true, Ordering::AcqRel));
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        let popped = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&popped, &p));
+        // Now that `used` is true, `try_release_unasked` refuses to drop it.
+        assert_eq!(try_release_unasked(&p, &mut queue), (false, false));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    /// A lasting pipeline is never budget-dropped, and one a budgeted wait
+    /// already dropped waits past the budget its next ask only when the switch
+    /// is on (#335).
+    #[test]
+    fn a_lasting_pipeline_is_never_budget_dropped() {
+        use FirstUseWait::*;
+        assert_eq!(first_use_wait(true, false, false), Lasting);
+        assert_eq!(first_use_wait(true, false, true), Lasting);
+        // (A lasting pipeline is not put through the dropped-once path either.)
+        assert_eq!(first_use_wait(true, true, true), Lasting);
+        // One a budgeted wait dropped once: the full wait only when opted in.
+        assert_eq!(first_use_wait(false, true, false), Budgeted);
+        assert_eq!(first_use_wait(false, true, true), KeepOnce);
+        // Nothing dropped yet: the frame's budget.
+        assert_eq!(first_use_wait(false, false, false), Budgeted);
+        assert_eq!(first_use_wait(false, false, true), Budgeted);
+    }
+
+    /// The lasting list is the compute pipelines and the one-time decoration /
+    /// LUT pixel shaders of the title (#335), by the hashes the frame listings
+    /// print; the 4 that choose the draws uploading their textures ahead stay
+    /// as they were.
+    #[test]
+    fn lasting_covers_compute_pipelines_and_the_one_time_pixel_shaders() {
+        assert!(lasting(true, std::iter::empty()));
+        // The title's own names, from `known-shaders.bin` of this build.
+        let one_time = [
+            // PS_BakeDecorations_0000_b1e4d949
+            "c0a7fe77b1862e10",
+            // PS_DecorationBlend_0010, _1000 and _1010 (ff00f5de)
+            "0d1575a396dfe513",
+            "b7cfd8dda91ebb6b",
+            "280967ad158cee0b",
+            // PS_DecorationBlend_0011 and _0000 (ff00f5de), #335
+            "fcee612943c008e0",
+            "d126bcae5d5d8d26",
+            // One-time env BRDF / area light / hair phase LUT integration
+            // (e4d137db), #335
+            "a467d848ace5810d",
+            "8992ac65c3b6b5eb",
+            "f9b6e2728e0628b0",
+            "1b86ffadd1d70850",
+            "8919e24c5ce2816a",
+            "2a0d503ba0532798",
+        ];
+        assert_eq!(crate::draw::BAKE_PIXEL_SHADERS.len(), one_time.len());
+        for hash in one_time {
+            assert!(lasting(false, [hash].into_iter()), "{hash}");
+            assert!(crate::draw::BAKE_PIXEL_SHADERS.contains(&hash), "{hash}");
+        }
+        assert_eq!(crate::draw::DECORATION_BAKE_PIXEL_SHADERS.len(), 4);
+        assert!(!lasting(false, ["deadbeefdeadbeef"].into_iter()));
+        assert!(!lasting(false, std::iter::empty()));
+    }
+
+    /// The dropped-once full wait is off unless
+    /// `VICTORY_PIPELINE_KEEP_ONCE_MS` names a positive number of milliseconds.
+    #[test]
+    fn keep_once_switch_is_off_by_default_and_takes_milliseconds() {
+        assert_eq!(parse_keep_once(None), None);
+        for off in ["", "0", " 0 ", "-5", "invalid"] {
+            assert_eq!(parse_keep_once(Some(off)), None, "{off:?}");
+        }
+        assert_eq!(parse_keep_once(Some("8")), Some(Duration::from_millis(8)));
+        assert_eq!(parse_keep_once(Some(" 4000 ")), Some(Duration::from_secs(4)));
+    }
+
+    /// A lasting wait's bank grows at a quarter of the time that passes, up to
+    /// 8 s, so no frame is held for long (#335).
+    #[test]
+    fn the_lasting_bank_grows_a_quarter_a_time_to_eight_seconds() {
+        assert_eq!(lasting_room(Duration::ZERO, Duration::ZERO), Duration::ZERO);
+        assert_eq!(lasting_room(Duration::ZERO, Duration::from_secs(4)), Duration::from_secs(1));
+        assert_eq!(lasting_room(Duration::from_secs(1), Duration::from_secs(4)), Duration::from_secs(2));
+        assert_eq!(lasting_room(Duration::ZERO, Duration::from_secs(100)), LASTING_BANK);
+        assert_eq!(lasting_room(LASTING_BANK, Duration::from_secs(100)), LASTING_BANK);
+    }
+
+    /// A frame's lasting waits take at most 4 s together, the rest is banked,
+    /// and a wait that ends early gives back what it did not use (#335).
+    #[test]
+    fn a_frames_lasting_waits_take_at_most_four_seconds_and_bank_the_rest() {
+        let now = Instant::now();
+        let mut spent = LastingSpent::new();
+        assert_eq!(take_lasting_budget(&mut spent, 7, now), LASTING_FRAME);
+        // The frame's lasting waits are used up, and the bank holds what was
+        // not spent (8 s - 4 s).
+        assert_eq!(take_lasting_budget(&mut spent, 7, now), Duration::ZERO);
+        assert_eq!(spent.bank.map(|(banked, _)| banked), Some(LASTING_BANK - LASTING_FRAME));
+        // A wait that ended after 1 s of its 4 gives 3 s back to the bank.
+        give_back_lasting(&mut spent, 7, LASTING_FRAME, Duration::from_secs(1));
+        assert_eq!(spent.frame_spent, Duration::from_secs(1));
+        assert_eq!(spent.bank.map(|(banked, _)| banked), Some(LASTING_BANK - Duration::from_secs(1)));
+        // A newer frame gets a fresh frame's worth, out of the bank.
+        assert_eq!(take_lasting_budget(&mut spent, 8, now), LASTING_FRAME);
+        // A wait that ended in an older frame leaves the current frame alone.
+        give_back_lasting(&mut spent, 7, Duration::ZERO, Duration::ZERO);
+        assert_eq!(spent.frame_spent, LASTING_FRAME);
+    }
+
+    /// A lasting wait puts its pipeline ahead of the queue it was asked for
+    /// behind; one a worker has taken is not put back (#335).
+    #[test]
+    fn a_lasting_wait_puts_its_pipeline_ahead_of_the_queue() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (first, lasting, taken) = (new(), new(), new());
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&first, REQUESTED), Some(true));
+        assert_eq!(queue.push(&lasting, REQUESTED), Some(true));
+        queue.bump(&lasting);
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &lasting));
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &first));
+        assert_eq!(queue.push(&taken, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &taken));
+        queue.bump(&taken);
+        assert!(queue.pop(false, usize::MAX).is_none());
     }
 }

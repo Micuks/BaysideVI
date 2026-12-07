@@ -33,7 +33,7 @@
 //!
 //! At the submission's turn on the lane, only order-dependent work remains:
 //! validating against intervening queue wait-floors and our own title-memory
-//! writes (landings, title buffer copies, remaps), acquiring
+//! writes (landings, title buffer copies, remaps, `Step::Run`), acquiring
 //! `FlightGuard`s, installing the validated early ask (and asking only any
 //! invalidated or missing ranges), refreshing any flight-held copies, taking
 //! snapshots, uploading card buffers, and sending. With the switch off (and
@@ -641,12 +641,10 @@ fn run_prep(prep: &SubmissionPrep) {
 
     let mut fronts: Vec<FoldedList> = Vec::new();
     let mut fills = do_copy.then(Fills::default);
-    let mut has_captured_copy = false;
 
     let mut plan_list = |list: &HostList, part_index: usize| {
         list.take_coming_early();
         let deferred = list.deferred();
-        has_captured_copy |= !deferred.copy_ranges.is_empty();
         fronts.push(plan_steps(list.id(), part_index, &deferred.copies, textures_wide, fills.as_mut()));
     };
 
@@ -666,28 +664,27 @@ fn run_prep(prep: &SubmissionPrep) {
         None => {}
     }
 
-    // A later part may only read its copy's destination after landing.
-    let do_copy = do_copy && !has_captured_copy;
-
     // Extract part-0 ask ranges and copy spans from `fronts` before handing
     // `fronts` to `result` (which allows `unfold` to proceed).
     let part0_fronts: Vec<&ListFront> = fronts.iter().filter(|f| f.part_index == 0).map(|f| &f.front).collect();
     let ask_ranges: Vec<(usize, usize)> = if !prep.behind_wait && crate::watch::once() && !part0_fronts.is_empty() {
-        // Gather per-copy coalesced intervals across part 0's `whole` entries.
-        let mut by_copy: super::ByCopy<super::SpanSet> = super::ByCopy::default();
+        // Gather per-copy spans across part 0's `whole` entries.
+        let mut by_copy: super::ByCopy<(usize, usize)> = super::ByCopy::default();
         for front in &part0_fronts {
             for (shadow, from, to) in &front.whole {
                 if shadow.asked_ahead() {
                     let key = Arc::as_ptr(shadow) as usize;
-                    by_copy.entry(key).or_default().insert(*from, *to);
+                    by_copy
+                        .entry(key)
+                        .and_modify(|s| {
+                            s.0 = s.0.min(*from);
+                            s.1 = s.1.max(*to);
+                        })
+                        .or_insert((*from, *to));
                 }
             }
         }
-        let mut ranges = Vec::with_capacity(by_copy.len());
-        for ivs in by_copy.into_values() {
-            ranges.extend_from_slice(ivs.as_slice());
-        }
-        ranges
+        by_copy.into_values().collect()
     } else {
         Vec::new()
     };
@@ -993,7 +990,7 @@ impl TurnPrep {
                     prep: list.prep(),
                     id: list.id(),
                     mark: steps_mark(&deferred.copies),
-                    writes_title: !deferred.copy_ranges.is_empty() || deferred.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..))),
+                    writes_title: deferred.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..))),
                     front,
                 }
             })

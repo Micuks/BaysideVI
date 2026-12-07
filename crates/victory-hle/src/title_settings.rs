@@ -10,6 +10,17 @@
 //! the title's thread; the update right after applies it as the title's
 //! menu would. Otherwise this reads only.
 //!
+//! While an external upscaler answers (NVIDIA DLSS or AMD FSR,
+//! `victory_gpu::overlay::taa`), the title's `taa` level is held at 0 -- no
+//! TAA and no jitter, the upscaler does the temporal filtering -- unless the
+//! user set that level (the overlay's menu, or `VICTORY_TITLE_QUALITY=taa=N`)
+//! or `VICTORY_KEEP_GAME_TAA` keeps it. That change rides the same request as
+//! the menu's, at the settings update or at a call of the title's into ours;
+//! when the title puts another level back (its own menu, a settings file
+//! reloaded) the probe asks for it again.
+//!
+//! Ported from gamingwithhomie/larp #518 (GPL-3.0-or-later).
+//!
 //! The enum members of the title's settings (`directionalShadowQuality`,
 //! `volumetricsQuality`, ...) are not in `settings.xml`, so the log is the
 //! only place that says which levels the console build runs at, and so
@@ -25,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use victory_gpu::overlay::feed::TitleKnob;
+use victory_gpu::overlay::taa;
 use victory_loader::settings_hook;
 use victory_loader::title_quality::{KNOBS, TITLE};
 
@@ -55,13 +67,19 @@ pub(crate) fn same_bytes(at: usize, bytes: &[u8]) -> bool {
     bytes.iter().enumerate().all(|(i, &b)| peek(at + i, 1) == Some(u64::from(b)))
 }
 
-/// The live collection, if the title has made its manager.
-fn collection(base: usize) -> Option<usize> {
+/// The settings manager, if the title has made it: the global's holder, the
+/// manager, its virtual function and the getter it holds.
+fn manager(base: usize) -> Option<usize> {
     let manager_holder = peek(base + MANAGER, 8)? as usize;
     let manager = peek(manager_holder + 8, 8)? as usize;
     let vtable = peek(manager, 8)? as usize;
     let settings_of = peek(vtable + 0x48, 8)? as usize;
-    (settings_of == base + SETTINGS_OF).then_some(manager + COLLECTION)
+    (settings_of == base + SETTINGS_OF).then_some(manager)
+}
+
+/// The live collection, if the title has made its manager.
+fn collection(base: usize) -> Option<usize> {
+    manager(base).map(|manager| manager + COLLECTION)
 }
 
 /// The levels, in the order of [`KNOBS`].
@@ -77,6 +95,11 @@ fn describe(levels: &[u32]) -> String {
 /// Starts the probe for the image at `base`, unless switched off.
 pub(crate) fn start(base: usize) {
     victory_gpu::overlay::feed::set_title_thread_point(title_thread_point);
+    // A `taa` level VICTORY_TITLE_QUALITY asked for is the user's own choice:
+    // the upscaler's bypass leaves it alone from here on (`taa`).
+    if let Some(level) = victory_loader::title_quality::asked_taa() {
+        taa::choose(level);
+    }
     if base == 0 || std::env::var_os("VICTORY_TITLE_SETTINGS_PROBE").is_some_and(|v| v == "0") {
         return;
     }
@@ -93,10 +116,13 @@ fn run(base: usize) {
     }
     let mut last: Option<Vec<u32>> = None;
     let mut start: Option<Vec<u32>> = None;
+    // The wrong `taa` level already asked about (`enforce_taa`).
+    let mut asked_taa: Option<u32> = None;
     loop {
         // Once a second, for the overlay's menu.
         std::thread::sleep(Duration::from_secs(1));
         let Some(now) = collection(base).and_then(levels) else { continue };
+        enforce_taa(base, &now, &mut asked_taa);
         // Before the settings are loaded the object is all zeros but for
         // what the constructor set: the first values that are not all zero
         // and hold still over two looks are the run's start.
@@ -118,6 +144,67 @@ fn run(base: usize) {
             last = Some(now);
         }
     }
+}
+
+/// Global pointer dereferenced without a null check (`mov al, [rax+0x13]`) by
+/// the settings-changed listener at `+0x577d570` (`+0x577d590` loads this
+/// slot). Early startup runs `settings_update` before this subsystem exists;
+/// firing a runtime settings request before it is initialized crashes with
+/// `0xc0000005` reading `0x13`.
+const SETTINGS_LISTENER_SINGLETON: usize = 0x07b9_7610;
+
+fn listener_ready(base: usize) -> bool {
+    base != 0 && peek(base + SETTINGS_LISTENER_SINGLETON, 8).is_some_and(|p| p >= 0x1_0000)
+}
+
+/// The title's TAA, held at the level the layer wants while an external
+/// upscaler answers: when the title holds another level again (its own
+/// menu, a settings file reloaded), the layer's change is asked the menu's
+/// way and made at a call of the title's into ours (`title_thread_point`).
+/// One ask per level seen, so a refused one is not asked every second.
+fn enforce_taa(base: usize, now: &[u32], asked: &mut Option<u32>) {
+    if !matches!(settings_hook::hooked(), Some(Ok(()))) || !listener_ready(base) {
+        return;
+    }
+    let Some(&live) = taa_index().and_then(|i| now.get(i)) else { return };
+    let Some(want) = taa::forced_taa() else { return };
+    if live == want {
+        *asked = None;
+        return;
+    }
+    if *asked == Some(live) || victory_gpu::overlay::feed::title_settings_pending() {
+        return;
+    }
+    tracing::info!(live, want, "title settings: the title's TAA is not the level the layer wants; its own settings request is asked for it");
+    victory_gpu::overlay::feed::request_title_settings_quiet(vec![(taa::TAA, want)]);
+    *asked = Some(live);
+}
+
+/// The `taa` member's place in [`KNOBS`].
+fn taa_index() -> Option<usize> {
+    KNOBS.iter().position(|k| k.name == taa::TAA)
+}
+
+/// The `taa` level the layer wants the title to hold now, if it holds
+/// another: what [`taa::forced_taa`] says (the user's own level, or 0 while
+/// the bypass is on), read from the current settings wrapper.
+fn taa_wanted(manager: *mut u8) -> Option<u32> {
+    let want = taa::forced_taa()?;
+    let offset = KNOBS.iter().find(|k| k.name == taa::TAA)?.offset;
+    let at = manager as usize + settings_hook::CURRENT + settings_hook::COLLECTION + offset;
+    // The member as `request` reads it, on the thread that applies settings.
+    (peek(at, 4)? as u32 != want).then_some(want)
+}
+
+/// The changes to ask of the title's settings: the menu's, plus the `taa`
+/// level the layer wants when the menu did not ask for one (the bypass).
+fn with_taa(mut changes: Vec<(&'static str, u32)>, wanted: Option<u32>) -> Vec<(&'static str, u32)> {
+    if let Some(want) = wanted
+        && !changes.iter().any(|(name, _)| *name == taa::TAA)
+    {
+        changes.push((taa::TAA, want));
+    }
+    changes
 }
 
 /// Whether the overlay's menu can change the levels, or why not.
@@ -168,9 +255,10 @@ enum Path {
 /// The title's settings update calls this first, on the title's thread
 /// (`victory_loader::settings_hook`, with `VICTORY_TITLE_SETTINGS_EDIT`, on
 /// unless `0`): it is counted (for the menu and the log), and when the
-/// overlay's menu has asked for levels, a copy of the current settings with
-/// them goes to the title's own request function, which the update right
-/// after applies (and its listeners remake what depends on them).
+/// overlay's menu has asked for levels -- or the layer's TAA bypass wants a
+/// level of its own (`taa`) -- a copy of the current settings with them goes
+/// to the title's own request function, which the update right after applies
+/// (and its listeners remake what depends on them).
 pub extern "system" fn update_hook(manager: *mut u8) {
     let calls = UPDATE_CALLS.fetch_add(1, Relaxed) + 1;
     UPDATE_LAST_MS.store(now_ms(), Relaxed);
@@ -179,15 +267,28 @@ pub extern "system" fn update_hook(manager: *mut u8) {
         UPDATE_THREAD.store(thread, Relaxed);
         tracing::info!(thread, "title settings: the game's settings update runs (its first call seen)");
     }
-    // The Cheats tab's waiting clicks: this is the game's update thread.
-    crate::title_cheats::update_point();
-    if !victory_gpu::overlay::feed::title_settings_pending() {
-        return;
+    // The Cheats tab's waiting clicks and automated benchmark ops: this is the game's update thread.
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::title_cheats::update_point();
+        crate::bench::update_point();
     }
-    let Some(changes) = victory_gpu::overlay::feed::take_title_settings_request() else {
-        return;
+    let asked = if victory_gpu::overlay::feed::title_settings_pending() {
+        victory_gpu::overlay::feed::take_title_settings_request().unwrap_or_default()
+    } else {
+        Vec::new()
     };
     let Some(base) = crate::runtime::main_image() else { return };
+    // The title's TAA, held at the level the layer wants while an external
+    // upscaler answers, beside whatever the menu asked for; this update
+    // applies both right after — once the settings-changed listeners'
+    // subsystems are initialized so early startup never faults on a null
+    // singleton (`+0x577d579` reading `[0x0 + 0x13]`).
+    let taa_want = if listener_ready(base) { taa_wanted(manager) } else { None };
+    let changes = with_taa(asked, taa_want);
+    if changes.is_empty() {
+        return;
+    }
     take(base, manager, &changes, Path::Update);
 }
 
@@ -201,12 +302,12 @@ fn title_thread_point() {
     let thread = UPDATE_THREAD.load(Relaxed);
     let since_update = now_ms().saturating_sub(UPDATE_LAST_MS.load(Relaxed));
     let waited = victory_gpu::overlay::feed::title_settings_request_age().unwrap_or_default();
-    // The menu's "Force apply": on whichever of the title's threads calls
-    // first (its frame wait or input reading), as long as the update is not
-    // running right now (it ran at least a second ago).
+    // The menu's "Apply" / "Force apply": on whichever of the title's threads
+    // calls first (its frame wait or input reading), as long as the update is
+    // not actively running right now.
     let forced = victory_gpu::overlay::feed::title_settings_forced();
     if forced {
-        if thread == 0 || since_update < 1000 {
+        if thread == 0 || since_update < 200 {
             return;
         }
     } else if thread == 0 || thread != thread_id() || since_update < 1000 || waited < Duration::from_millis(1500) {
@@ -238,15 +339,15 @@ fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Pa
     // (A panic must not unwind into the title's code.)
     let done = std::panic::catch_unwind(|| {
         let (what, changed) = request(base, manager, changes)?;
-        if changed && path == Path::Fallback {
-            apply_requested(base, manager)?;
+        if path == Path::Fallback {
+            apply_requested(base, manager, !changed)?;
         }
         Ok::<_, String>((what, changed))
     })
     .unwrap_or_else(|_| Err("a panic in our code".to_owned()));
     let by = match path {
         Path::Update => "the game's settings update",
-        Path::Fallback => "our fallback (the game's settings update had stopped running)",
+        Path::Fallback => "our forced apply",
     };
     match done {
         Ok((what, true)) => {
@@ -256,8 +357,8 @@ fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Pa
             title_settings_outcome(Outcome::Waiting, format!("Taken by {by}: {what}; reading the levels back."));
         }
         Ok((what, false)) => {
-            tracing::info!(levels = %what, by, "menu: the title's settings request saw no change");
-            title_settings_outcome(Outcome::Refused, format!("The game saw no change ({what})."));
+            tracing::info!(levels = %what, by, "menu: the title's settings request saw no change (forced apply ran)");
+            title_settings_outcome(Outcome::Applied, format!("Applied ({what})."));
         }
         Err(why) => {
             tracing::warn!(why, by, "title settings: the menu's levels not asked of the title");
@@ -267,11 +368,12 @@ fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Pa
 }
 
 /// What the update does with +0x2488 set: apply +0xf40 (unless a deferred
-/// apply waits), then clear the flag.
-fn apply_requested(base: usize, manager: *mut u8) -> Result<(), String> {
+/// apply waits), then clear the flag. When `force_now` is true (user clicked
+/// Apply with no new delta), still invokes the apply routine directly.
+fn apply_requested(base: usize, manager: *mut u8, force_now: bool) -> Result<(), String> {
     // SAFETY: the manager's flags, on the thread its update runs on.
     let flagged = unsafe { manager.add(settings_hook::APPLY_FLAG).read() } != 0;
-    if !flagged {
+    if !flagged && !force_now {
         // A change that waits for the deferred apply: the game's own.
         return Ok(());
     }
@@ -375,6 +477,20 @@ mod tests {
         assert_eq!(line.matches('=').count(), KNOBS.len());
     }
 
+    #[test]
+    fn the_taa_bypass_joins_the_menus_changes() {
+        // The layer's 0 is added beside the menu's other levels...
+        assert_eq!(with_taa(vec![("localShadowQuality", 3)], Some(0)), vec![("localShadowQuality", 3), ("taa", 0)]);
+        // ...and never over the user's own taa level.
+        assert_eq!(with_taa(vec![("taa", 2)], Some(0)), vec![("taa", 2)]);
+        // Nothing wanted (the title's own upscaler, or the opt-out): nothing added.
+        assert_eq!(with_taa(vec![("hairQuality", 1)], None), vec![("hairQuality", 1)]);
+        assert!(with_taa(Vec::new(), None).is_empty());
+        // The bypass alone is a change of the layer's.
+        assert_eq!(with_taa(Vec::new(), Some(0)), vec![("taa", 0)]);
+        assert_eq!(KNOBS[taa_index().unwrap()].offset, 0x7c);
+    }
+
     /// The request goes to the title's function with the manager and a copy
     /// of the current settings holding the levels asked for, the current
     /// ones untouched; a manager of another vtable is refused. On a fake
@@ -442,10 +558,12 @@ mod tests {
             assert_eq!(m.add(0x10).cast::<u32>().read(), 1);
             assert_eq!((flag.read(), m.add(0x20).cast::<u32>().read()), (0, 0x5a));
             // A change the request leaves for the deferred apply (no flag):
-            // not applied by us.
+            // not applied unless `force_now` is true.
             m.add(0x20).cast::<u32>().write(0);
-            assert!(apply_requested(base, m).is_ok());
+            assert!(apply_requested(base, m, false).is_ok());
             assert_eq!(m.add(0x20).cast::<u32>().read(), 0);
+            assert!(apply_requested(base, m, true).is_ok());
+            assert_eq!(m.add(0x20).cast::<u32>().read(), 0x5a);
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
     }

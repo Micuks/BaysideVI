@@ -33,17 +33,19 @@ pub(crate) const LISTED: u8 = 3;
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 96 << 20;
-/// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+/// Bytes and textures of one submission at most: small batches keep copy-queue
+/// fence latency minimal (~0.2 ms) so newly streamed textures flip out of the
+/// neutral grey stand-in before the frame submits.
+const BATCH: (u64, usize) = (2 << 20, 16);
 
-/// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
+/// Whether it is on (`VICTORY_UPLOAD_AHEAD`; on by default, `0` turns it off).
 pub(crate) fn on() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_UPLOAD_AHEAD") {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_none_or(|v| v != "0"))
 }
 
 /// An upload on its way.
@@ -56,14 +58,16 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    /// Calls `f` when the copy has run: now if it has.
+    /// Calls `f` when the copy has run: now if it has (never if aborted/unstaged).
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
         match then.as_mut() {
             Some(then) => then.push(Box::new(f)),
             None => {
                 drop(then);
-                f();
+                if self.copy.ahead.load(std::sync::atomic::Ordering::Acquire) == DONE {
+                    f();
+                }
             }
         }
     }
@@ -125,7 +129,11 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.on_demand
+            && s.first >= s.level0
+            && !s.uploaded.load(Relaxed)
+            && s.once.load(Relaxed)
+            && matches!(*s.card.lock().unwrap_or_else(|e| e.into_inner()), super::Card::None)
     }) else {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
@@ -174,11 +182,12 @@ pub(crate) fn wait_room(until: std::time::Instant) -> bool {
 }
 
 /// How long the submissions of a frame wait in all for uploads on their way,
-/// in microseconds (`VICTORY_TEXTURES_LAND_US`, 1,000; 0: not at all, as
-/// before): [`land`].
+/// in microseconds (`VICTORY_TEXTURES_LAND_US`, 6,000; 0: not at all): [`land`].
+/// Only blocks while copy-queue uploads are actively in flight; 2 ms timed out
+/// on ~30% of submissions during streaming bursts, leaving slots on grey.
 pub(crate) fn land_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| std::env::var("VICTORY_TEXTURES_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_000))
+    *US.get_or_init(|| std::env::var("VICTORY_TEXTURES_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6_000))
 }
 
 /// Since the start: submissions that waited ([`land`]), the microseconds, and
@@ -239,6 +248,53 @@ pub(crate) fn wait_idle(until: std::time::Instant) -> bool {
     true
 }
 
+/// Waits only until the specific host-texture `serials` are no longer pending
+/// in [`ON_THEIR_WAY`] (promoting any still queued to the front of [`QUEUE`]),
+/// or until `until`. Avoids stalling an exact decoration bake behind up to
+/// 96 MiB of unrelated world texture uploads.
+pub(crate) fn wait_for_serials(serials: &[u64], until: std::time::Instant) -> bool {
+    if serials.is_empty() {
+        return true;
+    }
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    if !way.iter().any(|(s, _)| serials.contains(s)) {
+        return true;
+    }
+    drop(way);
+    // Promote any matching queued jobs to the front so upload workers pick them
+    // up immediately ahead of unrelated world textures.
+    {
+        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() > 1 {
+            let mut urgent = Vec::new();
+            let mut i = 0;
+            while i < queue.len() {
+                if serials.contains(&queue[i].copy.serial) {
+                    if let Some(job) = queue.remove(i) {
+                        urgent.push(job);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            for job in urgent.into_iter().rev() {
+                queue.push_front(job);
+            }
+            QUEUE.1.notify_all();
+        }
+    }
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    while way.iter().any(|(s, _)| serials.contains(s)) {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        let wait = (until - now).min(std::time::Duration::from_millis(5));
+        way = LANDED.wait_timeout(way, wait).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
@@ -274,7 +330,14 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            let count = if crate::residency::limited_host_ram() {
+                2
+            } else if std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) >= 16 {
+                6
+            } else {
+                4
+            };
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -306,7 +369,7 @@ impl Worker {
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -323,20 +386,32 @@ impl Worker {
                     jobs.push(job);
                 }
             }
-            value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            for job in &jobs {
+                job.staging.refresh();
             }
-            finish(jobs);
+            let (staged, unstaged): (Vec<_>, Vec<_>) = jobs
+                .into_iter()
+                .partition(|job| job.staging.staged.load(std::sync::atomic::Ordering::Acquire));
+            if !unstaged.is_empty() {
+                abort_jobs(unstaged);
+            }
+            if staged.is_empty() {
+                continue;
+            }
+            value += 1;
+            match self.copy(&staged, value) {
+                Ok(()) => finish(staged),
+                Err(e) => {
+                    tracing::warn!(error = %e, textures = staged.len(), fence = value, "uploads ahead did not run");
+                    abort_jobs(staged);
+                }
+            }
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
-        // SAFETY: this worker's allocator and list, whose last submission has
-        // run; the jobs hold what the list names until after the wait.
+    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
+        // SAFETY: this worker owns the allocator and list, and its previous
+        // batch has completed.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
@@ -344,13 +419,66 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            self.list.cast()
+        }
+    }
+
+    fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+        let list = self.record_batch(jobs).or_else(|error| {
+            // Nothing was submitted yet; a list that failed Close cannot be reset.
+            let host = crate::host::host().ok_or_else(|| error.clone())?;
+            // SAFETY: querying the existing device before retrying on it.
+            unsafe { host.device.GetDeviceRemovedReason()? };
+            tracing::warn!(%error, "retrying background texture upload with a new copy list");
+            *self = Self::new(&host.device, self.queue.clone())?;
+            self.record_batch(jobs)
+        })?;
+        // SAFETY: the jobs hold the copy resources until this worker confirms
+        // its fence.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(list)]);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            verify_copy_fence(value, self.fence.GetCompletedValue())?;
         }
         Ok(())
     }
+}
+
+fn verify_copy_fence(expected: u64, completed: u64) -> windows::core::Result<()> {
+    if completed == u64::MAX {
+        return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
+    }
+    if completed < expected {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            format!("copy fence reached {completed}, expected {expected}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Drops failed or unstaged background upload jobs without publishing
+/// unuploaded/recycled staging memory, and re-queues their slots.
+fn abort_jobs(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.copy.ahead.store(NONE, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        crate::descriptor::host::read_short(job.staging.memory as u64);
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        LANDED.notify_all();
+    }
+    let count = jobs.len() as u64;
+    for job in jobs {
+        let _ = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    *out = out.saturating_sub(count);
+    OUT.1.notify_all();
 }
 
 impl Job {
@@ -386,7 +514,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
         job.staging.note_filled(&job.copy, 0);
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy.ahead.store(DONE, std::sync::atomic::Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     {
@@ -435,6 +563,14 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_completed_copy_fence_can_publish_textures() {
+        assert!(verify_copy_fence(17, 16).is_err());
+        assert!(verify_copy_fence(17, u64::MAX).is_err());
+        assert!(verify_copy_fence(17, 17).is_ok());
+        assert!(verify_copy_fence(17, 18).is_ok());
+    }
 
     #[test]
     fn the_submissions_of_a_frame_share_one_wait() {

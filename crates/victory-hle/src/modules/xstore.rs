@@ -1,11 +1,18 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active (a full, owned game); the user owns no add-ons but
+//! those named in `VICTORY_OWNED` (durables the user bought on their console
+//! account, whose licences are then valid); what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
+//!
+//! Ported from gamingwithhomie/larp #523 (GPL-3.0-or-later): the
+//! `VICTORY_OWNED` switch (upstream's `LARP_OWNED`) and the durable
+//! licences it grants.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::{Mutex, OnceLock};
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL, E_INVALIDARG};
 use super::xgameruntime::{
@@ -89,7 +96,8 @@ extern "system" fn associated_products_async(
     offline(block, "associated products")
 }
 
-/// The user owns no add-ons: an empty query.
+/// No add-on is enumerated: an empty query. Ownership is answered per
+/// durable in [`license_for_durables_async`] instead, one id at a time.
 extern "system" fn entitled_products_async(
     _: This,
     _: Handle,
@@ -141,18 +149,57 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// The store ids of add-ons the user owns on their console account
+/// (`VICTORY_OWNED`: ids separated by commas, as the store names them, such
+/// as `9PN4LLBR8RCH`, the Ultimate Edition Upgrade). Not set: none, as
+/// before. Only durables named here get a valid licence; nothing is granted
+/// by pattern or to every id asked.
+fn owned_ids() -> &'static [String] {
+    static OWNED: OnceLock<Vec<String>> = OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids = parse_owned(&std::env::var("VICTORY_OWNED").unwrap_or_default());
+        tracing::info!(owned = ?ids, "store: add-ons the user owns (VICTORY_OWNED)");
+        ids
+    })
+}
+
+/// [`owned_ids`] from the variable's text: ids separated by commas,
+/// trimmed, empty ones dropped and the rest upper-cased as the store names
+/// them. [`licensed`] folds case anyway, so an id typed in another case
+/// still matches.
+fn parse_owned(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Whether `id` is one the user owns. Split from the callback so the rule
+/// is testable without the process-wide variable (read once, into
+/// [`owned_ids`]) and so a title's own casing never matters.
+fn licensed(owned: &[String], id: &str) -> bool {
+    owned.iter().any(|o| o.eq_ignore_ascii_case(id))
+}
+
+/// A durable's licence is valid if the user owns it ([`owned_ids`]). Every
+/// id asked is said once, with the answer, so the ids a title asks for can
+/// be read from the log.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = licensed(owned_ids(), &id);
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+        said.push(id.clone());
+        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+    }
+    drop(said);
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -614,6 +661,73 @@ mod tests {
         assert_eq!(
             query(&OBJECT, c"9NOTINSTALLED".as_ptr(), 33, id.as_mut_ptr()),
             E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn the_owned_variable_is_parsed_into_store_ids() {
+        // Unset or empty: no add-ons, the answer before the switch existed.
+        assert!(parse_owned("").is_empty());
+        assert!(parse_owned("  , ,").is_empty());
+        // As the store names them: commas separate, blanks are dropped and
+        // case does not matter.
+        assert_eq!(
+            parse_owned(" 9pn4llbr8rch ,, 9abc, "),
+            ["9PN4LLBR8RCH", "9ABC"]
+        );
+        let owned = parse_owned("9PN4LLBR8RCH");
+        assert!(licensed(&owned, "9PN4LLBR8RCH"));
+        assert!(licensed(&owned, "9pn4llbr8rch"));
+        assert!(!licensed(&owned, "9OTHER"));
+        assert!(!licensed(&[], "9PN4LLBR8RCH"));
+    }
+
+    #[test]
+    fn a_durable_licence_answers_from_ownership() {
+        type License = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
+        let validity = method::<extern "system" fn(This, Handle) -> bool>(&OBJECT, 0xb0);
+        // The licence query's result shape is the package licence's: a
+        // handle whose address says whether the licence is valid.
+        for (owned, valid) in [(true, true), (false, false)] {
+            let mut b = block();
+            assert_eq!(license_for(owned, &mut b), S_OK);
+            assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+            let mut l = std::ptr::null();
+            assert_eq!(
+                method::<License>(&OBJECT, 0x240)(&OBJECT, &mut b, &mut l),
+                S_OK
+            );
+            assert_eq!(validity(&OBJECT, l), valid);
+        }
+    }
+
+    #[test]
+    fn the_products_query_is_empty() {
+        // `VICTORY_OWNED` changes licences, not what is enumerated: the
+        // products query is still a query of no products and no next page.
+        type Entitled = extern "system" fn(This, Handle, u32, u32, *mut AsyncBlock) -> HRESULT;
+        type QueryResult = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
+        let this: This = &OBJECT;
+        let mut b = block();
+        assert_eq!(
+            method::<Entitled>(&OBJECT, 0x48)(this, handle(&CONTEXT), 0, 0, &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        let mut q = std::ptr::null();
+        assert_eq!(
+            method::<QueryResult>(&OBJECT, 0x50)(this, &mut b, &mut q),
+            S_OK
+        );
+        assert_eq!(q, handle(&QUERY));
+        assert!(!method::<extern "system" fn(This, Handle) -> bool>(
+            &OBJECT, 0x80
+        )(this, q));
+        assert_eq!(
+            method::<extern "system" fn(This, Handle, *mut c_void, *const c_void) -> HRESULT>(
+                &OBJECT, 0x78
+            )(this, q, std::ptr::null_mut(), std::ptr::null()),
+            S_OK
         );
     }
 }

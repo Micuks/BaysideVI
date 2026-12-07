@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
@@ -111,14 +112,18 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
+    let title = if is_picture_window(parent, width, height) { w!("Revictory") } else { name };
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
+    if parent.is_null() {
+        apply_app_icon(hwnd);
+    }
     hwnd
 }
 
@@ -138,15 +143,60 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
+    let title = if is_picture_window(parent, width, height) {
+        c"Revictory".as_ptr().cast()
+    } else {
+        name
+    };
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
+    if parent.is_null() {
+        apply_app_icon(hwnd);
+    }
     hwnd
+}
+
+/// Applies the embedded application icon (resource ID 1 in `victory.exe`) to
+/// a top-level game window. No-op in test binaries that do not link the icon.
+fn apply_app_icon(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: loads the process's embedded icon resource (if present) and assigns it to `hwnd`.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return;
+        }
+        let big = wm::LoadImageW(
+            module,
+            1 as PCWSTR,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXICON),
+            wm::GetSystemMetrics(wm::SM_CYICON),
+            wm::LR_DEFAULTCOLOR,
+        );
+        if !big.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as WPARAM, big as LPARAM);
+        }
+        let small = wm::LoadImageW(
+            module,
+            1 as PCWSTR,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXSMICON),
+            wm::GetSystemMetrics(wm::SM_CYSMICON),
+            wm::LR_DEFAULTCOLOR,
+        );
+        if !small.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as WPARAM, small as LPARAM);
+        }
+    }
 }
 
 /// A console title sizes its window to its render target (
@@ -293,6 +343,19 @@ extern "system" fn window_proc(
     if let Some(answer) = victory_gpu::overlay::input::message(hwnd as isize, message, wparam, lparam) {
         return answer;
     }
+    // In-world phone YouTube app: F7 quick-toggle when phone is up, and full
+    // keyboard/mouse forwarding while YouTube is open.
+    #[cfg(windows)]
+    if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
+        return answer;
+    }
+    // The KB+M layer's Raw Input sink (`VICTORY_KBM_GTA=1`): bank device
+    // counts for the mouse-look poll. No-op until the sink registered, and
+    // the message still goes to the title's procedure below.
+    #[cfg(windows)]
+    if message == wm::WM_INPUT {
+        super::gameinput::raw_mouse_input(lparam);
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -308,12 +371,57 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // Moving the mouse (>= 4 px from the last position, so synthetic focus
+    // WM_MOUSEMOVE messages are ignored) or clicking restores the cursor after
+    // controller input auto-hid it.
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    ) {
+        let moved = if message == wm::WM_MOUSEMOVE {
+            use std::sync::atomic::AtomicI32;
+            static LAST_X: AtomicI32 = AtomicI32::new(i32::MIN);
+            static LAST_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            let px = LAST_X.load(Ordering::Relaxed);
+            let py = LAST_Y.load(Ordering::Relaxed);
+            if px == i32::MIN {
+                LAST_X.store(x, Ordering::Relaxed);
+                LAST_Y.store(y, Ordering::Relaxed);
+                false
+            } else if (x - px).abs() >= 4 || (y - py).abs() >= 4 {
+                LAST_X.store(x, Ordering::Relaxed);
+                LAST_Y.store(y, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if moved && super::gameinput::note_mouse_activity() {
+            let set_lparam = (wm::HTCLIENT as isize) | ((wm::WM_MOUSEMOVE as isize) << 16);
+            // SAFETY: asynchronous post to our own window on its UI thread.
+            unsafe {
+                let _ = wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, set_lparam);
+            }
+        }
+    }
     // Auto-hide the Windows cursor inside the game window's client area while
-    // GTA mouse-look lock (`~` / `F2`) is active, and restore it immediately
-    // when unlocked (`~` / `F2` / `Esc` / `P`).
+    // GTA mouse-look lock (`~` / `F2`), Free-Cam mouse aim, physical
+    // controller usage or the menu's "Hide cursor" is active, and restore it
+    // immediately when released.
     if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
         static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
-        if super::gameinput::cursor_locked() {
+        if (super::gameinput::cursor_locked() || victory_gpu::overlay::hide_cursor())
+            && !victory_gpu::phone_screen::is_capturing_input()
+        {
             CURSOR_HIDDEN.store(true, Ordering::Relaxed);
             // SAFETY: hides the cursor only inside our client area on the UI thread.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
@@ -346,6 +454,141 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// Handles F7 quick-toggle and forwards mouse/keyboard input to the embedded
+/// WebView2 YouTube phone app while it is open.
+#[cfg(windows)]
+fn phone_youtube_message(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    use victory_gpu::phone_screen::{self, PhoneInput};
+    const VK_F7: usize = 0x76;
+    const VK_ESCAPE: usize = 0x1B;
+
+    if message == wm::WM_KEYDOWN
+        && wparam == VK_F7
+        && (lparam & (1 << 30)) == 0
+        && phone_screen::feature_enabled()
+    {
+        phone_screen::toggle_youtube_via_f7("wm_keydown");
+        return Some(0);
+    }
+    if !phone_screen::is_capturing_input() {
+        return None;
+    }
+
+    let norm_xy = |lp: LPARAM| -> (f32, f32) {
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        // SAFETY: plain client-rect query of our window.
+        unsafe { wm::GetClientRect(hwnd, &mut rect) };
+        let w = (rect.right - rect.left).max(1) as f32;
+        let h = (rect.bottom - rect.top).max(1) as f32;
+        let x = (lp as u16 as i16) as f32;
+        let y = ((lp >> 16) as u16 as i16) as f32;
+        ((x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0))
+    };
+
+    match message {
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
+            if wparam == VK_ESCAPE {
+                phone_screen::set_youtube_open(false);
+                return Some(0);
+            }
+            phone_screen::push_input(PhoneInput::Key {
+                vk: wparam as u16,
+                down: true,
+            });
+            Some(0)
+        }
+        wm::WM_KEYUP | wm::WM_SYSKEYUP => {
+            phone_screen::push_input(PhoneInput::Key {
+                vk: wparam as u16,
+                down: false,
+            });
+            Some(0)
+        }
+        wm::WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam as u32)
+                && !ch.is_control()
+            {
+                phone_screen::push_input(PhoneInput::Char(ch));
+            }
+            Some(0)
+        }
+        wm::WM_MOUSEMOVE => {
+            use std::sync::atomic::AtomicU32;
+            static LAST_MOUSE_PX: AtomicU32 = AtomicU32::new(u32::MAX);
+            let px = (lparam as u16 as i16) as i32;
+            let py = ((lparam >> 16) as u16 as i16) as i32;
+            let packed = ((px as u16 as u32) << 16) | (py as u16 as u32);
+            let prev = LAST_MOUSE_PX.swap(packed, Ordering::Relaxed);
+            if prev != u32::MAX {
+                let prev_x = (prev >> 16) as u16 as i16 as i32;
+                let prev_y = (prev & 0xffff) as u16 as i16 as i32;
+                // Ignore synthetic or sub-2px WM_MOUSEMOVE so gamepad stick
+                // cursor movement never snaps back to a stationary OS cursor.
+                if (px - prev_x).abs() < 2 && (py - prev_y).abs() < 2 {
+                    return Some(0);
+                }
+            }
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::set_cursor_norm(nx, ny, true);
+            phone_screen::push_input(PhoneInput::MouseMove { nx, ny });
+            Some(0)
+        }
+        wm::WM_LBUTTONDOWN => {
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::set_cursor_norm(nx, ny, true);
+            phone_screen::push_input(PhoneInput::MouseButton {
+                nx,
+                ny,
+                down: true,
+                right: false,
+            });
+            Some(0)
+        }
+        wm::WM_LBUTTONUP => {
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::set_cursor_norm(nx, ny, true);
+            phone_screen::push_input(PhoneInput::MouseButton {
+                nx,
+                ny,
+                down: false,
+                right: false,
+            });
+            Some(0)
+        }
+        wm::WM_RBUTTONDOWN => {
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::push_input(PhoneInput::MouseButton {
+                nx,
+                ny,
+                down: true,
+                right: true,
+            });
+            Some(0)
+        }
+        wm::WM_RBUTTONUP => {
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::push_input(PhoneInput::MouseButton {
+                nx,
+                ny,
+                down: false,
+                right: true,
+            });
+            Some(0)
+        }
+        wm::WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            phone_screen::push_input(PhoneInput::MouseWheel { delta_y: delta });
+            Some(0)
+        }
+        _ => None,
     }
 }
 
@@ -457,8 +700,10 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    // SAFETY: ends this process, as the console ends a suspended title. A run
+    // asked to start again from the menu leaves [`victory_core::restart::AGAIN`],
+    // which the launcher starts the game again on.
+    unsafe { TerminateProcess(GetCurrentProcess(), victory_core::restart::exit_code(0) as u32) };
 }
 
 pub(crate) fn module() -> HleModule {
@@ -663,6 +908,33 @@ mod tests {
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn picture_windows_are_titled_revictory() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("Original Title"),
+            0,
+            0,
+            0,
+            1280,
+            720,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let mut text = [0u16; 32];
+        // SAFETY: our window; the buffer holds 32 characters.
+        unsafe {
+            let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 32);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "Revictory");
             wm::DestroyWindow(hwnd);
         }
     }

@@ -44,8 +44,8 @@ use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
 use windows::core::Interface;
 
 /// Whether the policy is on (`VICTORY_VRAM_POLICY`; `0`: off).
-pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_VRAM_POLICY")
+pub(crate) const fn on() -> bool {
+    true
 }
 
 /// Whether the line new textures stop at lies above the line the sweep
@@ -61,8 +61,8 @@ pub(crate) fn on() -> bool {
 /// by index made none for want of room. A margin between what is drained to
 /// and what is admitted up to lets the sweep work while new textures still
 /// have room.
-pub(crate) fn gap_on() -> bool {
-    crate::toggled!("VICTORY_VRAM_GAP")
+pub(crate) const fn gap_on() -> bool {
+    true
 }
 
 /// The least number of points between the two lines ([`lines_for`]). The
@@ -215,8 +215,8 @@ pub(crate) fn evacuate_on() -> bool {
 /// (`VICTORY_KEEP_LEVELS`) or is filled from title memory, and the slots
 /// that show the old one show it until then. The old one goes when the last
 /// slot and list let it go, and its block with it.
-pub(crate) fn repack_on() -> bool {
-    crate::toggled!("VICTORY_POOL_REPACK")
+pub(crate) const fn repack_on() -> bool {
+    true
 }
 
 /// Since the start: copies moved out of sparse blocks ([`repack_order`]),
@@ -342,8 +342,8 @@ pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64,
 /// the next. In play-20261128-164643-fast-softpages it held 3,036 MB of
 /// texture levels while the blocks held 3,380 MB of copies, and of 257,313
 /// copies the sweep let go of by blocks and age 112,771 were made again.
-pub(crate) fn title_frees() -> bool {
-    crate::toggled!("VICTORY_VRAM_TITLE_FREES")
+pub(crate) const fn title_frees() -> bool {
+    true
 }
 
 /// What the title has of the memory a copy was filled from: the levels the
@@ -480,6 +480,79 @@ fn age_step(idle: u64) -> u8 {
     }
 }
 
+/// Whether the sweep asks what the title has of the copies nothing holds in
+/// rounds (`VICTORY_SWEEP_ROUND`, on; `0`: from the first of them each time
+/// and for three milliseconds, as before; A/B-able): [`ask_order`],
+/// [`ask_us`].
+///
+/// The asking is bounded in time, and it began with the same copy every
+/// time: the first thousand or so by address were asked again each second,
+/// and a copy behind them only once those before it had gone by their age.
+/// At the end of play-20261206-152141 (the card at 100 % of 12,202 MB for 70
+/// seconds, 1,689 slots on the stand-in as no new texture was made) the
+/// title had let go of the memory of 1,601 MB of the 4,672 MB of copies,
+/// 27 MB of it held by a slot or a list, while the sweep let go of 4 to 89
+/// MB in five seconds; of 21,555 MB it let go in fourteen minutes 15,726 MB
+/// were copies of what the title still had, and 8,339 MB were made again.
+pub(crate) fn round_on() -> bool {
+    crate::toggled!("VICTORY_SWEEP_ROUND")
+}
+
+/// For how long a sweep asks what the title has of its candidates, in
+/// microseconds: three milliseconds as before; eight with [`round_on`] when
+/// the sweep runs beside the submitting thread (`aside`, `host::later`), which
+/// the bound was for.
+pub(crate) fn ask_us(aside: bool) -> u128 {
+    if aside && round_on() { 8_000 } else { 3_000 }
+}
+
+/// Where the last asking of each kind stopped ([`ask_order`], [`ask_next`]):
+/// the address after the last copy asked, of those with pages of their own
+/// and of the smaller ones (0: the next begins anew).
+pub(crate) static ASK_FROM: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Since the start: sweeps that asked, the copies they could ask about
+/// (nothing held them), those asked, those of them the title had let go of
+/// ([`Backing`] other than held), the microseconds of asking, and the rounds
+/// completed of the copies with pages of their own.
+pub(crate) static ASKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The order in which a sweep asks what the title has of its candidates
+/// (`copies`: each one's title texture and its bytes), as indexes into
+/// `copies`: those of [`OWN_PAGES`] or more (a change is told of them alone,
+/// and they are most of the bytes) and the smaller ones apart, each kind
+/// from the address its last asking stopped at (`from`, [`ASK_FROM`]) on,
+/// then those before it. The first kind is asked for three quarters of the
+/// time, the second for the rest ([`ask_us`]): every copy is asked about
+/// within a few sweeps, and none waits behind copies that stay.
+pub(crate) fn ask_order(copies: &[(usize, u64)], from: [usize; 2]) -> [Vec<usize>; 2] {
+    let kind = |small: bool| {
+        let mut order: Vec<usize> = (0..copies.len()).filter(|&i| (copies[i].1 < OWN_PAGES) == small).collect();
+        order.sort_unstable_by_key(|&i| (copies[i].0 < from[usize::from(small)], copies[i].0));
+        order
+    };
+    [kind(false), kind(true)]
+}
+
+/// Where a kind's next asking begins ([`ASK_FROM`]) after the first `asked`
+/// of its `order` ([`ask_order`] of `copies`, begun at `from`) were asked:
+/// the address after the last one asked; 0 when all were (or none is
+/// there): anew. None asked: `from`, as it was. And whether this asking
+/// ended a round: it came past the last copy and began with the first again,
+/// or asked all.
+pub(crate) fn ask_next(copies: &[(usize, u64)], order: &[usize], asked: usize, from: usize) -> (usize, bool) {
+    let n = asked.min(order.len());
+    // (Those from `from` on come first in the order.)
+    let ahead = order.iter().take_while(|&&i| copies[i].0 >= from).count();
+    let round = n > 0 && (n == order.len() || n > ahead);
+    let next = match n {
+        n if n == order.len() => 0,
+        0 => from,
+        n => copies[order[n - 1]].0 + 1,
+    };
+    (next, round)
+}
+
 /// The order in which `candidates` go over the line, and what each gives
 /// back as counted against [`Plan::most`]: `live` is each block's bytes of
 /// live textures (`pool::live_by_block`), `block` a block's size.
@@ -582,8 +655,8 @@ static CHANGES: AtomicU64 = AtomicU64::new(0);
 ///   through (`texture::alias`), and up to 64 MB of spare batch buffers;
 /// - of the PC's memory 584 MB of what submissions send (`host::send`; one
 ///   buffer of 512 MB), and 896 MB of staging blocks for 74 MB of staging.
-pub(crate) fn trim_idle() -> bool {
-    crate::toggled!("VICTORY_TRIM_IDLE")
+pub(crate) const fn trim_idle() -> bool {
+    true
 }
 
 /// How long something of ours must have been unused to go ([`trim_idle`]).
@@ -766,12 +839,13 @@ fn priority_on() -> bool {
 /// Textures given the high priority ([`keep_first`]), and those refused.
 static KEPT_FIRST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Makes `object` (a render target, depth or a texture the card writes) one
-/// of the last the system moves out of the card's memory when it has to
-/// (`ID3D12Device1::SetResidencyPriority`, high). Textures the title fills
+/// Makes `object` (a render target, depth, BVH arena heap/buffer, or texture
+/// the card writes) one of the last the system moves out of the card's memory
+/// when it has to (`ID3D12Device1::SetResidencyPriority`, high). Never call on
+/// placed or reserved resources or descriptor heaps. Textures the title fills
 /// stay at the normal priority: they can be read over the bus a while, and
 /// the policy lets them go first.
-pub(crate) fn keep_first(device: &ID3D12Device, object: &ID3D12Resource) {
+pub(crate) fn keep_first(device: &ID3D12Device, object: &impl Interface) {
     if !on() || !priority_on() {
         return;
     }
@@ -861,8 +935,32 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let known = [targets, blocks, outside, buffers, bvh, measured].into_iter().fold(0u64, u64::saturating_add);
     let percent = |part: u64| (part * 100).checked_div(budget).unwrap_or(0);
     let rest = used.saturating_sub(known);
+    let mut extra = String::new();
+    if since[0] > 0 {
+        use std::fmt::Write;
+        let _ = write!(extra, " | evicted={} ({} MB)", since[0], mb(since[1]));
+    }
+    if used > budget {
+        extra.push_str(" | OVER BUDGET");
+    }
+    tracing::info!(
+        "{}/{} MB ({}%, target {}%) | shared={} MB | tex={} MB, rt={} MB, buf={} MB, other={} MB{extra}",
+        mb(used),
+        mb(budget),
+        percent(used),
+        target_percent(),
+        mb(shared),
+        mb(blocks + outside),
+        mb(targets),
+        mb(buffers + bvh),
+        mb(rest + measured),
+    );
+    if !victory_core::logging::stats_enabled() {
+        return;
+    }
     let rest_parts = rest_split(rest, used, crate::ledger::on().then(|| crate::ledger::totals()[0]));
     tracing::info!(
+        target: victory_core::logging::STATS_TARGET,
         "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%; new textures made up to {}%, VICTORY_VRAM_GAP={}), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB ({}); in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
         mb(budget),
         mb(line),
@@ -900,10 +998,32 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         KEPT_FIRST[0].load(Relaxed),
         KEPT_FIRST[1].load(Relaxed),
     );
+    let asked = ASKED.each_ref().map(|a| a.load(Relaxed));
+    let let_go_as = LET_GO_AS.each_ref().map(|s| s.each_ref().map(|v| v.load(Relaxed)));
+    tracing::info!(
+        target: victory_core::logging::STATS_TARGET,
+        "what the title has of the copies nothing holds, as the sweep over the line asks it (VICTORY_SWEEP_ROUND={}), since the start: {} sweeps asked, {} copies they could ask about, {} asked in {} ms, {} of those let go of by the title, {} rounds of the copies of 64 KiB or more; let go by the sweep: gone {} {} MB, changed {} {} MB, partly there {} {} MB, what the title still had {} {} MB",
+        u8::from(round_on()),
+        asked[0],
+        asked[1],
+        asked[2],
+        asked[4] / 1000,
+        asked[3],
+        asked[5],
+        let_go_as[0][0],
+        mb(let_go_as[0][1]),
+        let_go_as[1][0],
+        mb(let_go_as[1][1]),
+        let_go_as[2][0],
+        mb(let_go_as[2][1]),
+        let_go_as[3][0],
+        mb(let_go_as[3][1]),
+    );
     let again = crate::descriptor::AGAIN_KINDS.each_ref().map(|a| a.load(Relaxed));
     let small = crate::draw::HEAP_TEXTURES_SMALL.each_ref().map(|a| a.load(Relaxed));
     let pressed = crate::resource::PRESSED.each_ref().map(|a| a.load(Relaxed));
     tracing::info!(
+        target: victory_core::logging::STATS_TARGET,
         "residency (VICTORY_VRAM_POLICY), since the start: textures whose view was written into a slot again or into many (VICTORY_WAITING_AGAIN): made {} the title fills {} MB, {} targets {} MB (VICTORY_WAITING_AGAIN_WRITES=1, VICTORY_WAITING_AGAIN_TARGETS=1); left waiting for a recorded command that writes them (their copy would hold nothing yet): {} targets slots only read {} MB of title memory, {} targets a slot writes {} MB, of all those {} made later by a pass; blocks of textures repacked (VICTORY_POOL_REPACK): {} copies {} MB moved into fuller blocks, {} sparse blocks so emptied; textures the card had no room for: {} made at a few levels {} MB (VICTORY_FULL_SMALL_KB), {} made due again for their levels once it had room; {} sweeps let go of copies nothing holds for {} MB asked by textures held back (VICTORY_EVICT_FOR_ROOM); {} slots showed the stand-in rather than another texture while the card had no room (VICTORY_FULL_STANDIN); copies made with fewer levels than their view shows for the card's pressure (512 from halfway between the line drained to and the one new textures stop at, or with VICTORY_LEVELS_MIDWAY=0 from the former): {} at most 1,024 texels a side, {} at 512, {} at 256, {} by VICTORY_TEXTURE_MAX",
         again[0],
         mb(again[1]),
@@ -931,7 +1051,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     // (`VICTORY_VRAM_OTHERS`: what other programs hold of the card, the
     // budget's other side.)
     if let Some(sample) = crate::others::last() {
-        tracing::info!("{}", crate::others::line(&sample, budget, used));
+        tracing::info!(target: victory_core::logging::STATS_TARGET, "{}", crate::others::line(&sample, budget, used));
     }
     // (`VICTORY_VRAM_LEDGER`: what keeps the textures of sparse blocks in
     // them, and every object by what made it, `crate::ledger`.)
@@ -939,6 +1059,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         let c = crate::resource::BLOCK_CENSUS.each_ref().map(|c| c.load(Relaxed));
         let [local, shared_noted] = crate::ledger::totals();
         tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
             "blocks of textures under half full (VICTORY_VRAM_LEDGER): {} of {} MiB, their textures {} MB held by a slot or a list or copied into (the sweep never lets those go), {} MB used within a second, {} MB idle; {} of those blocks hold nothing held ({} MB of holes the sweep could give back by letting their textures go), the census walked {} ms; emptied under the line (VICTORY_POOL_EVACUATE=1, {}): {} textures {} MB since the start; of the card's memory in use, {} MB is not noted by the ledger (the driver, pipelines, descriptor heaps, swap chain, what the layer makes elsewhere), and of the PC's memory shared with the card {} MB (the command allocators of the host lists among it: what each list's longest recording took, kept while the list lives)",
             c[0],
             u.block >> 20,
@@ -955,14 +1076,16 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
             mb(shared.saturating_sub(shared_noted)),
         );
         if let Some(line) = crate::ledger::line() {
-            tracing::info!("{line}");
+            tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
         }
         let [waits, us, longest] = crate::resource::TEXTURES_WAITED.each_ref().map(|n| n.load(Relaxed));
         tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
             "the table of title textures (the sweep's looks hold it, a texture made or released takes it), since the start: waited for {waits} times, {} ms in all, the longest {longest} us",
             us / 1000
         );
         tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
             "buffers of ours given back as nothing needed them for {} s (VICTORY_TRIM_IDLE={}), since the start: {} MB of the card's memory, {} MB of the PC's; alive now of what views in another format are copied through: {} in {} buffers, of small textures placed at 64 KiB: {}",
             TRIM_AFTER_MS / 1000,
             u8::from(trim_idle()),
@@ -974,6 +1097,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         );
         let [idle, idle_bytes, free, free_bytes] = crate::shadow::windows_idle(30_000);
         tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
             "windows of title memory unused for 30 s: {} {} MB, of them {} {} MB held by no list and no slot (let go after VICTORY_WINDOW_IDLE_S={} s while the windows come to more than {} MB); so let go since the start: {}, of them asked for again {} (their buffers made in {} ms in all, the longest {} us, the copy from title memory not counted)",
             idle,
             mb(idle_bytes),
@@ -988,6 +1112,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         );
         let [windows, window_bytes, tails, grid] = crate::shadow::window_trim();
         tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
             "windows of title memory outside buffers (the PC's memory the card reads through them): {} alive {} MB; of that, tails (VICTORY_WINDOW_TAILS=1) would leave out about {} MB below the lowest ask of the windows asked for without a length, and a 1 MiB grid (VICTORY_WINDOW_KB=1024) about {} MB outside the asks of the others",
             windows,
             mb(window_bytes),
@@ -1083,6 +1208,7 @@ mod tests {
         assert_eq!(plan(budget, 10_300 * MB, 0, 0, 4_096 * MB, 90).most, 0);
         // Over the line but under 95 %: 2.5 s unused.
         assert_eq!(plan(budget, 10_500 * MB, 0, 0, 0, 90).idle_ms, 2_500);
+        assert_eq!(plan(budget, 9_500 * MB, 0, 500 * MB, 0, 85).idle_ms, 2_500);
     }
 
     #[test]
@@ -1196,6 +1322,53 @@ mod tests {
         // Emptying sparse blocks takes those of blocks that empty alone.
         let order = drain_order(&candidates, &live, BLOCK, true, true);
         assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    /// The asking goes round: each kind from where its last asking stopped,
+    /// and every copy is reached.
+    #[test]
+    fn the_asking_goes_round_the_copies() {
+        const BIG: u64 = 256 << 10;
+        const TINY: u64 = 8 << 10;
+        let copies = [(10, BIG), (20, TINY), (30, BIG), (40, BIG), (50, TINY), (60, BIG)];
+        let ats = |order: &[usize]| order.iter().map(|&i| copies[i].0).collect::<Vec<_>>();
+        // Anew: each kind by address.
+        let [big, small] = ask_order(&copies, [0, 0]);
+        assert_eq!(ats(&big), [10, 30, 40, 60]);
+        assert_eq!(ats(&small), [20, 50]);
+        // Two of the big ones were asked, none of the small: the next asking
+        // begins behind them, and the small ones' where it was.
+        assert_eq!(ask_next(&copies, &big, 2, 0), (31, false));
+        assert_eq!(ask_next(&copies, &small, 0, 0), (0, false));
+        let from = [31, 0];
+        let [big, small] = ask_order(&copies, from);
+        assert_eq!(ats(&big), [40, 60, 10, 30]);
+        // To the last one: the round ends with the asking that begins with
+        // the first again, not here.
+        assert_eq!(ask_next(&copies, &big, 2, 31), (61, false));
+        assert_eq!(ats(&ask_order(&copies, [61, 0])[0]), [10, 30, 40, 60]);
+        assert_eq!(ask_next(&copies, &ask_order(&copies, [61, 0])[0], 1, 61), (11, true));
+        // Three more, past the end and on from the first: a round. One small.
+        assert_eq!(ask_next(&copies, &big, 3, 31), (11, true));
+        assert_eq!(ask_next(&copies, &small, 1, 0), (21, false));
+        let [big, small] = ask_order(&copies, [11, 21]);
+        assert_eq!(ats(&big), [30, 40, 60, 10]);
+        assert_eq!(ats(&small), [50, 20]);
+        // All of a kind (or more than there are): anew, a round. None
+        // there: anew.
+        assert_eq!(ask_next(&copies, &big, 4, 11), (0, true));
+        assert_eq!(ask_next(&copies, &small, 9, 21), (0, true));
+        assert_eq!(ask_next(&[], &[], 0, 7), (0, false));
+        // Every copy is asked within two askings of half of each kind,
+        // wherever they began: the same copies are not asked again first.
+        let (mut from, mut seen) = ([35, 45], std::collections::BTreeSet::new());
+        for _ in 0..2 {
+            let [big, small] = ask_order(&copies, from);
+            seen.extend(ats(&big[..2]));
+            seen.extend(ats(&small[..1]));
+            from = [ask_next(&copies, &big, 2, from[0]).0, ask_next(&copies, &small, 1, from[1]).0];
+        }
+        assert_eq!(seen.len(), 6);
     }
 
     #[test]
@@ -1343,6 +1516,8 @@ mod tests {
     #[test]
     fn reserves_local_vram_on_host_adapter() {
         let Some(host) = crate::host::host() else { return };
+        let Some(adapter) = &host.adapter else { return };
+        reserve(adapter);
         if let Some([own, _]) = host.video_memory_groups() {
             eprintln!(
                 "local VRAM: budget={} MB, used={} MB, available_for_reservation={} MB, reserved={} MB",
@@ -1351,7 +1526,7 @@ mod tests {
                 own[2] >> 20,
                 own[3] >> 20,
             );
-            assert!(own[3] > 0, "CurrentReservation should be non-zero after Host init");
+            assert!(own[3] > 0, "CurrentReservation should be non-zero after reserve");
         }
     }
 }

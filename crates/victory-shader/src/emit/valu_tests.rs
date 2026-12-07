@@ -522,65 +522,6 @@ fn packed_add_selects_halves_of_inline_constants() {
     }
 }
 
-/// The float `v_cvt_f32_f64` gives for `x`: Rust's rounding (to nearest
-/// even), with results below the smallest normal float flushed to signed
-/// zero as the console's default float mode does.
-fn cvt_f32_f64_reference(x: f64) -> u32 {
-    let r = x as f32;
-    if r.is_subnormal() || (r == 0.0 && x != 0.0) {
-        r.to_bits() & 0x8000_0000
-    } else {
-        r.to_bits()
-    }
-}
-
-#[test]
-#[ignore = "expects results below the smallest normal float flushed to zero; the IEEE lowering (v_cvt_f32_f64_matches_ieee754) is kept until the console's mode is checked"]
-fn v_cvt_f32_f64_rounds_to_nearest_even() {
-    // v_cvt_f32_f64 v0, v[1:2] (VOP1 opcode 0x0f)
-    let shader = build_valu_cs(&[vop1(0x00f, 0, vgpr(1))]);
-    let tie_even = 1.0f64 + f64::from(f32::EPSILON) / 2.0; // ties to 1.0
-    let tie_odd = 1.0f64 + 1.5 * f64::from(f32::EPSILON); // ties up to 1 + 2 ulp
-    let values = [
-        0.0,
-        -0.0,
-        1.0,
-        -2.5,
-        std::f64::consts::PI,
-        1.0e-3,
-        123_456_789.123,
-        tie_even,
-        tie_odd,
-        1.0 + f64::from(f32::EPSILON) * 0.75,
-        f64::from(f32::MAX),
-        f64::from(f32::MAX) * 1.000_000_1, // rounds to infinity
-        1.0e300,
-        -1.0e300,
-        1.0e-40, // a float denormal: flushed
-        -1.0e-300,
-        f64::from(f32::MIN_POSITIVE),
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NAN,
-    ];
-    let inputs: Vec<[u32; 4]> = values
-        .iter()
-        .map(|x| {
-            let b = x.to_bits();
-            [b as u32, (b >> 32) as u32, 0, 0]
-        })
-        .collect();
-    run_cases(&shader, &inputs, |backend, i, _, got| {
-        let x = values[i];
-        if x.is_nan() {
-            assert!(f32::from_bits(got).is_nan(), "{backend}: cvt({x}) = {got:#010x}, want NaN");
-            return;
-        }
-        let want = cvt_f32_f64_reference(x);
-        assert_eq!(got, want, "{backend}: cvt({x:e}) = {got:#010x}, want {want:#010x}");
-    });
-}
-
 /// The lane `v_permlane16_b32` (`cross` false) or `v_permlanex16_b32` reads
 /// for `lane`, with selector dwords `s1` (lanes 0-7 of a row) and `s2`.
 fn permlane_source(lane: u32, s1: u32, s2: u32, cross: bool) -> u32 {
@@ -2349,7 +2290,7 @@ fn f16_round_at_end(words: &[u32]) -> Option<u8> {
     let modes = super::lower::f16_round_modes(&p);
     // The block that holds the program's last instruction before s_endpgm.
     let last = words.len() - 1;
-    let at = (last * 4) as usize;
+    let at = last * 4;
     p.blocks
         .iter()
         .zip(&modes)
@@ -2383,4 +2324,146 @@ fn the_f16_rounding_mode_follows_paths() {
     assert_eq!(f16_round_at_end(&[a, b, 0xBA80_0801, 0, cvt]), Some(3), "f32 field");
     // s_round_mode 0xC: f16 toward zero.
     assert_eq!(f16_round_at_end(&[0xBFA4_000C, cvt]), Some(3), "s_round_mode");
+}
+
+struct NativeFp16Guard(Option<bool>);
+
+impl NativeFp16Guard {
+    fn set(on: bool) -> Self {
+        Self(super::lower::TEST_NATIVE_FP16.replace(Some(on)))
+    }
+}
+
+impl Drop for NativeFp16Guard {
+    fn drop(&mut self) {
+        super::lower::TEST_NATIVE_FP16.set(self.0);
+    }
+}
+
+/// VOPC `op vcc, src0, vsrc1`.
+const fn vopc(op: u8, src0: u16, vsrc1: u8) -> u32 {
+    0x3E << 25 | (op as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+}
+
+const fn dpp16_quad_perm(vsrc0: u8, p0: u8, p1: u8, p2: u8, p3: u8) -> u32 {
+    let ctrl = (p0 as u32 & 3)
+        | ((p1 as u32 & 3) << 2)
+        | ((p2 as u32 & 3) << 4)
+        | ((p3 as u32 & 3) << 6);
+    vsrc0 as u32 | (ctrl << 8) | (0xF << 24) | (0xF << 28)
+}
+
+const fn sdwa_word(vsrc0: u8, dst_sel: u8, src0_sel: u8, src1_sel: u8) -> u32 {
+    vsrc0 as u32
+        | ((dst_sel as u32 & 7) << 8)
+        | ((src0_sel as u32 & 7) << 16)
+        | ((src1_sel as u32 & 7) << 24)
+}
+
+#[test]
+fn v_mov_b32_dpp_does_not_propagate_stale_float_caches() {
+    let _native = NativeFp16Guard::set(true);
+    // v5 = f32(lane_id); v6 = v_mov_b32_dpp v5 quad_perm:[1,0,3,2]; v6 = 1.0 + v6
+    let mut f32_body = vec![
+        vop1(0x006, 5, vgpr(0)),            // v_cvt_f32_u32 v5, v0
+        vop1(0x001, 6, 0xFA),               // v_mov_b32_dpp v6, v5 ...
+        dpp16_quad_perm(5, 1, 0, 3, 2),     // quad_perm:[1,0,3,2]
+        vop2(0x003, 6, 0xF2, 6),            // v_add_f32 v6, 1.0, v6
+    ];
+    f32_body.extend_from_slice(&vop3(0x360, 12, vgpr(6), 128, 0)); // v_readlane_b32 s12, v6, 0
+    f32_body.push(vop1(0x001, 0, sgpr(12))); // v_mov_b32 v0, s12
+    let f32_shader = build_cs(&f32_body, 32, 0);
+    run_cases(&f32_shader, &[[0, 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 2.0f32.to_bits(), "{backend}: v_mov_b32_dpp f32 lane 0");
+    });
+
+    // v5 = f32(lane_id); v6 = pkrtz_f16(v5, v5); v7 = v_mov_b32_dpp v6 quad_perm:[1,0,3,2]
+    let mut f16_body = vec![
+        vop1(0x006, 5, vgpr(0)),            // v_cvt_f32_u32 v5, v0
+        vop2(0x02F, 6, vgpr(5), 5),         // v_cvt_pkrtz_f16_f32 v6, v5, v5
+        vop1(0x001, 7, 0xFA),               // v_mov_b32_dpp v7, v6 ...
+        dpp16_quad_perm(6, 1, 0, 3, 2),     // quad_perm:[1,0,3,2]
+        vop1(0x00B, 7, vgpr(7)),            // v_cvt_f32_f16 v7, v7
+    ];
+    f16_body.extend_from_slice(&vop3(0x360, 12, vgpr(7), 128, 0)); // v_readlane_b32 s12, v7, 0
+    f16_body.push(vop1(0x001, 0, sgpr(12))); // v_mov_b32 v0, s12
+    let f16_shader = build_cs(&f16_body, 32, 0);
+    run_cases(&f16_shader, &[[0, 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 1.0f32.to_bits(), "{backend}: v_mov_b32_dpp f16 lane 0");
+    });
+}
+
+#[test]
+fn v_mov_b32_sdwa_dword_dst_does_not_propagate_stale_float_caches() {
+    let _native = NativeFp16Guard::set(true);
+    // FP32: v5 = 0.0 + v1 (= 2.0f, 0x4000_0000); v6 = v_mov_b32_sdwa v5 dst_sel:DWORD src0_sel:WORD_1 (= 0x0000_4000)
+    let f32_body = [
+        vop2(0x003, 5, 0x80, 1), // v_add_f32 v5, 0, v1
+        vop1(0x001, 6, 0xF9), // v_mov_b32_sdwa v6, v5 ...
+        sdwa_word(5, 6, 5, 6), // dst_sel:DWORD(6), src0_sel:WORD_1(5)
+        vop2(0x003, 0, 0xF2, 6), // v_add_f32 v0, 1.0, v6
+    ];
+    let f32_shader = build_valu_cs(&f32_body);
+    run_cases(&f32_shader, &[[2.0f32.to_bits(), 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 1.0f32.to_bits(), "{backend}: v_mov_b32_sdwa f32");
+    });
+
+    // FP16: v5 = pkrtz_f16(v1, v2) = [1.0h, 2.0h]; v6 = v_mov_b32_sdwa v5 dst_sel:DWORD src0_sel:WORD_1
+    let f16_body = [
+        vop2(0x02F, 5, vgpr(1), 2), // v_cvt_pkrtz_f16_f32 v5, v1, v2
+        vop1(0x001, 6, 0xF9), // v_mov_b32_sdwa v6, v5 ...
+        sdwa_word(5, 6, 5, 6), // dst_sel:DWORD(6), src0_sel:WORD_1(5)
+        vop1(0x00B, 0, vgpr(6)), // v_cvt_f32_f16 v0, v6
+    ];
+    let f16_shader = build_valu_cs(&f16_body);
+    run_cases(
+        &f16_shader,
+        &[[1.0f32.to_bits(), 2.0f32.to_bits(), 0, 0]],
+        |backend, _, _, got| {
+            assert_eq!(got, 2.0f32.to_bits(), "{backend}: v_mov_b32_sdwa f16");
+        },
+    );
+}
+
+#[test]
+fn v_cndmask_b32_sdwa_and_dpp_do_not_propagate_stale_f16_vals() {
+    let _native = NativeFp16Guard::set(true);
+    // SDWA: v5 = [0.5h, 1.0h], v6 = [2.0h, 4.0h], vcc = (v1 != 0)
+    // v7 = v_cndmask_b32_sdwa v5, v6, vcc dst_sel:DWORD src0_sel:WORD_1 src1_sel:WORD_1
+    let sdwa_body = [
+        vop1(0x001, 5, 0xF0), // v_mov_b32 v5, 0.5
+        vop1(0x001, 6, 0xF2), // v_mov_b32 v6, 1.0
+        vop2(0x02F, 5, vgpr(5), 6), // v_cvt_pkrtz_f16_f32 v5, v5, v6 -> [0.5h, 1.0h]
+        vop1(0x001, 6, 0xF4), // v_mov_b32 v6, 2.0
+        vop1(0x001, 7, 0xF6), // v_mov_b32 v7, 4.0
+        vop2(0x02F, 6, vgpr(6), 7), // v_cvt_pkrtz_f16_f32 v6, v6, v7 -> [2.0h, 4.0h]
+        vopc(0x0C5, 0x80, 1), // v_cmp_ne_u32_e32 vcc, 0, v1
+        vop2(0x001, 7, 0xF9, 6), // v_cndmask_b32_sdwa v7, v5, v6, vcc ...
+        sdwa_word(5, 6, 5, 5), // dst_sel:DWORD(6), src0_sel:WORD_1(5), src1_sel:WORD_1(5)
+        vop1(0x00B, 0, vgpr(7)), // v_cvt_f32_f16 v0, v7
+    ];
+    let sdwa_shader = build_valu_cs(&sdwa_body);
+    run_cases(&sdwa_shader, &[[0, 0, 0, 0], [1, 0, 0, 0]], |backend, i, _, got| {
+        let want = if i == 0 { 1.0f32 } else { 4.0f32 };
+        assert_eq!(got, want.to_bits(), "{backend}: v_cndmask_b32_sdwa case {i}");
+    });
+
+    // DPP: 4+ lanes; v5 = [lane_id as f16, lane_id as f16], v6 = [1.0h, lane_id as f16], vcc = 0
+    // v7 = v_cndmask_b32_dpp v5, v6, vcc quad_perm:[1,0,3,2]
+    let mut dpp_body = vec![
+        vop1(0x006, 5, vgpr(0)),            // v_cvt_f32_u32 v5, v0
+        vop2(0x02F, 5, vgpr(5), 5),         // v_cvt_pkrtz_f16_f32 v5, v5, v5
+        vop1(0x006, 6, vgpr(0)),            // v_cvt_f32_u32 v6, v0
+        vop2(0x02F, 6, 0xF2, 6),            // v_cvt_pkrtz_f16_f32 v6, 1.0, v6
+        vopc(0x0C5, 0x80, 5),               // v_cmp_ne_u32_e32 vcc, 0, v5 -> false on lane 0
+        vop2(0x001, 7, 0xFA, 6),            // v_cndmask_b32_dpp v7, v5, v6, vcc ...
+        dpp16_quad_perm(5, 1, 0, 3, 2),     // quad_perm:[1,0,3,2]
+        vop1(0x00B, 7, vgpr(7)),            // v_cvt_f32_f16 v7, v7
+    ];
+    dpp_body.extend_from_slice(&vop3(0x360, 12, vgpr(7), 128, 0)); // v_readlane_b32 s12, v7, 0
+    dpp_body.push(vop1(0x001, 0, sgpr(12))); // v_mov_b32 v0, s12
+    let dpp_shader = build_cs(&dpp_body, 32, 0);
+    run_cases(&dpp_shader, &[[0, 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 1.0f32.to_bits(), "{backend}: v_cndmask_b32_dpp f16 lane 0");
+    });
 }

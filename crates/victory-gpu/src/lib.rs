@@ -12,13 +12,10 @@
 //! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
 //! [`signature`] command signatures, [`pipeline`] pipeline states,
 //! [`frame`] frame pacing, [`object`] what all console graphics objects
-//! share, [`console`] which console model the title sees. Planned:
-//! `present` (swap chain).
+//! share, [`console`] which console model the title sees.
 
 #[cfg(windows)]
 mod ambient;
-#[cfg(windows)]
-mod antilag2;
 #[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
@@ -49,13 +46,14 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+pub mod dlss;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
-pub mod dxr;
-#[cfg(windows)]
 pub mod external;
 pub mod fence;
+pub mod finals;
 pub mod frame;
 #[cfg(windows)]
 pub mod framegen;
@@ -81,14 +79,17 @@ mod land;
 mod ledger;
 pub mod list;
 mod live;
-#[cfg(windows)]
-mod mirror;
 pub mod object;
 #[cfg(windows)]
 pub mod overlay;
+#[cfg(windows)]
+pub mod phone_screen;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
+#[cfg(windows)]
+mod card_pool;
+mod shared_pool;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -97,6 +98,7 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
+pub(crate) mod queues;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
@@ -121,6 +123,8 @@ mod soft;
 mod tiles;
 pub mod signature;
 mod switch;
+#[cfg(windows)]
+mod tablewrite;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
@@ -140,6 +144,8 @@ mod others;
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod watchdraw;
+#[cfg(windows)]
+pub mod recomp_mem;
 #[cfg(windows)]
 mod texback;
 
@@ -179,22 +185,25 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use soft::{
-    Coming, SoftHooks, soft_counts, soft_pages_level, soft_told, title_memory_asking, title_memory_coming, title_memory_leaving, title_memory_soft,
-    title_memory_soft_mapped, title_memory_soft_shown, title_memory_there, title_memory_unchanged, use_soft_pages, use_soft_pages_batch,
+    Coming, SoftHooks, soft_counts, soft_pages_level, soft_told, title_memory_asking, title_memory_coming,
+    title_memory_coming_raced, title_memory_leaving, title_memory_soft, title_memory_soft_mapped,
+    title_memory_soft_shown, title_memory_there, title_memory_unchanged, use_soft_pages, use_soft_pages_batch,
 };
 /// DirectStorage's bytes are at an address the title sees them at (counts,
 /// diagnostics builds: `late`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use late::landed as title_memory_landed;
 #[cfg(windows)]
-pub use texback::waiting_now as texback_waiting;
+pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 #[cfg(windows)]
-pub use host::place::bvh_size_copy_enabled;
+pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_splitting_ranges, title_memory_unmapping,
+    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_watched,
     title_memory_written,
     title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
-    title_virtual_free, title_virtual_free_with,
 };
+
+#[cfg(windows)]
+pub use watch::title_memory_release;

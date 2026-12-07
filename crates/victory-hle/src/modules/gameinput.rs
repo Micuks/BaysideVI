@@ -20,6 +20,21 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use victory_core::pad::{fallback_key, PadControl};
+
+mod hid;
+#[cfg(windows)]
+pub mod mousehook;
+/// Raw Input mouse counts for the KB+M layer (`VICTORY_MOUSE_RAW`).
+#[cfg(windows)]
+mod rawmouse;
+
+/// Feeds one `WM_INPUT` message to the KB+M raw sink. No-op unless the layer
+/// registered it (`VICTORY_KBM_GTA=1` and `VICTORY_MOUSE_RAW` not zero).
+#[cfg(windows)]
+pub(crate) fn raw_mouse_input(lparam: isize) {
+    rawmouse::input(lparam);
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -36,9 +51,10 @@ const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
 
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
+/// The four bits `vehicle` composes at the wheel are `pub(crate)`.
 const MENU: u32 = 0x1;
 const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
+pub(crate) const A: u32 = 0x4;
 const B: u32 = 0x8;
 const X: u32 = 0x10;
 const Y: u32 = 0x20;
@@ -46,9 +62,9 @@ const UP: u32 = 0x40;
 const DOWN: u32 = 0x80;
 const LEFT: u32 = 0x100;
 const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
-const LEFT_STICK: u32 = 0x1000;
+pub(crate) const LEFT_SHOULDER: u32 = 0x400;
+pub(crate) const RIGHT_SHOULDER: u32 = 0x800;
+pub(crate) const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
@@ -62,22 +78,24 @@ const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
+/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The keys are
+/// [`victory_core::pad::fallback_key`]'s, which anything that shows a
+/// control to the player reads, so the input and the prompts agree.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+    (fallback_key(PadControl::Menu), MENU), // Esc
+    (fallback_key(PadControl::View), VIEW), // Tab
+    (fallback_key(PadControl::A), A),       // Enter
+    (fallback_key(PadControl::B), B),       // Backspace
+    (fallback_key(PadControl::X), X),
+    (fallback_key(PadControl::Y), Y),
+    (fallback_key(PadControl::Up), UP), // arrows
+    (fallback_key(PadControl::Down), DOWN),
+    (fallback_key(PadControl::Left), LEFT),
+    (fallback_key(PadControl::Right), RIGHT),
+    (fallback_key(PadControl::LeftShoulder), LEFT_SHOULDER),
+    (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
+    (fallback_key(PadControl::LeftStick), LEFT_STICK),
+    (fallback_key(PadControl::RightStick), RIGHT_STICK),
 ];
 
 /// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
@@ -120,24 +138,143 @@ const GTA_BUTTONS: [(u8, u32); 26] = [
 #[cfg(windows)]
 static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Returns true while GTA mouse-look lock (`~` / `F2`) is active and the
-/// cursor should be hidden inside the client area.
+/// Whether the cursor is auto-hidden because a physical controller is actively
+/// being used; cleared on real mouse movement or clicks via [`note_mouse_activity`].
 #[cfg(windows)]
-pub(crate) fn cursor_locked() -> bool {
-    CURSOR_LOCKED.load(Ordering::Relaxed)
+static GAMEPAD_CURSOR_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a physical controller reading has intentional user input (above a
+/// small deadzone so idle stick drift does not hide the cursor while using KBM).
+fn pad_has_activity(pad: &PadState) -> bool {
+    pad.buttons != 0
+        || pad.left_trigger > 0.15
+        || pad.right_trigger > 0.15
+        || pad.left_x.abs() > 0.25
+        || pad.left_y.abs() > 0.25
+        || pad.right_x.abs() > 0.25
+        || pad.right_y.abs() > 0.25
 }
 
-/// Whether the overlay's menu has the keyboard and the mouse
-/// (`victory_gpu::overlay`): the title then reads nothing held.
+/// Clears controller-driven cursor hiding when the user moves or clicks the
+/// mouse inside the game window. Returns `true` if the cursor was hidden for
+/// controller input and should be restored immediately.
+#[cfg(windows)]
+pub(crate) fn note_mouse_activity() -> bool {
+    GAMEPAD_CURSOR_HIDDEN.swap(false, Ordering::AcqRel)
+}
+
+/// Returns true while GTA mouse-look lock (`~` / `F2`), Free-Cam flight mouse
+/// aim, or active physical controller input should hide the cursor inside the
+/// client area. Always false while the overlay menu is open so the cursor stays visible.
+#[cfg(windows)]
+pub(crate) fn cursor_locked() -> bool {
+    !victory_gpu::overlay::feed::menu_open()
+        && (CURSOR_LOCKED.load(Ordering::Relaxed)
+            || GAMEPAD_CURSOR_HIDDEN.load(Ordering::Relaxed)
+            || victory_gpu::overlay::feed::freecam_enabled())
+}
+
+/// Whether the overlay's menu or the in-world phone YouTube app has input:
+/// the title then reads nothing held.
 fn overlay_captured() -> bool {
     #[cfg(windows)]
     {
-        victory_gpu::overlay::captured()
+        victory_gpu::overlay::captured() || victory_gpu::phone_screen::is_capturing_input()
     }
     #[cfg(not(windows))]
     {
         false
     }
+}
+
+#[cfg(windows)]
+static SWALLOW_B_UNTIL_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Translates physical gamepad input into virtual cursor / scroll / click /
+/// back / search / play-pause events for the in-world phone YouTube app.
+#[cfg(windows)]
+fn drive_phone_pad(pad: PadState) {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use victory_gpu::phone_screen::{self, PhoneInput};
+
+    struct Prev {
+        buttons: u32,
+        last_tick: Instant,
+    }
+    static PREV: Mutex<Option<Prev>> = Mutex::new(None);
+
+    let now = Instant::now();
+    let mut guard = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = guard.get_or_insert(Prev {
+        buttons: pad.buttons,
+        last_tick: now,
+    });
+    let dt = now.saturating_duration_since(prev.last_tick).as_secs_f32().clamp(0.001, 0.05);
+    prev.last_tick = now;
+
+    // Left stick moves virtual cursor smoothly across the phone screen.
+    let lx = if pad.left_x.abs() > 0.16 { pad.left_x } else { 0.0 };
+    let ly = if pad.left_y.abs() > 0.16 { -pad.left_y } else { 0.0 };
+    if lx != 0.0 || ly != 0.0 {
+        let speed = 0.75; // full screen width in ~1.3s
+        let (nx, ny) = phone_screen::move_cursor_delta(lx * speed * dt, ly * speed * dt);
+        phone_screen::push_input(PhoneInput::MouseMove { nx, ny });
+    }
+
+    // Right stick Y or D-Pad Up/Down scrolls YouTube.
+    let mut scroll = 0i32;
+    if pad.right_y.abs() > 0.18 {
+        scroll += (pad.right_y * 900.0 * dt) as i32;
+    }
+    if pad.buttons & UP != 0 {
+        scroll += (650.0 * dt) as i32;
+    }
+    if pad.buttons & DOWN != 0 {
+        scroll -= (650.0 * dt) as i32;
+    }
+    if scroll != 0 {
+        phone_screen::push_input(PhoneInput::PadScroll(scroll));
+    }
+
+    let pressed = pad.buttons & !prev.buttons;
+    let released = prev.buttons & !pad.buttons;
+
+    if pressed & A != 0 {
+        phone_screen::push_input(PhoneInput::PadClick(true));
+    }
+    if released & A != 0 {
+        phone_screen::push_input(PhoneInput::PadClick(false));
+    }
+    if pressed & X != 0 {
+        phone_screen::push_input(PhoneInput::PadSearch);
+    }
+    if pressed & Y != 0 {
+        phone_screen::push_input(PhoneInput::PadPlayPause);
+    }
+    if pressed & LEFT != 0 {
+        phone_screen::push_input(PhoneInput::Key { vk: 0x25, down: true });
+        phone_screen::push_input(PhoneInput::Key { vk: 0x25, down: false });
+    }
+    if pressed & RIGHT != 0 {
+        phone_screen::push_input(PhoneInput::Key { vk: 0x27, down: true });
+        phone_screen::push_input(PhoneInput::Key { vk: 0x27, down: false });
+    }
+    // Press B: go back in YouTube history if available, otherwise close YouTube
+    // back to the phone home screen. Mask B from reaching GTA until released so
+    // closing YouTube never accidentally puts the phone away too.
+    if pressed & B != 0 {
+        SWALLOW_B_UNTIL_RELEASE.store(true, Ordering::Release);
+        phone_screen::push_input(PhoneInput::PadBack);
+    }
+    if pressed & VIEW != 0 {
+        phone_screen::set_youtube_open(false);
+    }
+
+    prev.buttons = pad.buttons;
 }
 
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
@@ -260,26 +397,27 @@ impl MouseButtons {
 }
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
+/// `vehicle` builds the driving one from this.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+pub(crate) struct PadState {
+    pub(crate) buttons: u32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
+    pub(crate) left_x: f32,
+    pub(crate) left_y: f32,
+    pub(crate) right_x: f32,
+    pub(crate) right_y: f32,
 }
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct KeyState {
-    scan_code: u32,
-    code_point: u32,
-    virtual_key: u8,
-    dead_key: bool,
+pub(crate) struct KeyState {
+    pub(crate) scan_code: u32,
+    pub(crate) code_point: u32,
+    pub(crate) virtual_key: u8,
+    pub(crate) dead_key: bool,
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
@@ -624,15 +762,49 @@ impl Hub {
     /// cursor go.
     fn poll(&self) {
         let captured = overlay_captured();
-        let (pads, keys, mouse) = {
+        #[cfg(windows)]
+        let phone_capturing = victory_gpu::phone_screen::is_capturing_input();
+        let (mut pads, keys, mut mouse) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] =
-                std::array::from_fn(|slot| source.pad(slot).map(|pad| if captured { PadState::default() } else { pad }));
+            let pads: [_; PADS] = std::array::from_fn(|slot| {
+                source.pad(slot).map(|mut pad| {
+                    #[cfg(windows)]
+                    if phone_capturing && slot == 0 {
+                        drive_phone_pad(pad);
+                    } else if slot == 0
+                        && SWALLOW_B_UNTIL_RELEASE.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        if pad.buttons & B != 0 {
+                            pad.buttons &= !B;
+                        } else {
+                            SWALLOW_B_UNTIL_RELEASE
+                                .store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    if captured { PadState::default() } else { pad }
+                })
+            });
             let keys = if captured { Vec::new() } else { source.keys() };
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse_pad(stand_in_active && !captured);
             (pads, keys, mouse)
         };
+        if let Some(bench) = crate::bench::pad_state() {
+            let synth = PadState {
+                buttons: bench.buttons,
+                left_trigger: bench.left_trigger,
+                right_trigger: bench.right_trigger,
+                left_x: bench.left_x,
+                left_y: bench.left_y,
+                right_x: bench.right_x,
+                right_y: bench.right_y,
+            };
+            mouse = merged(mouse, synth);
+            if !self.one_pad
+                && let Some(pad) = pads.iter_mut().flatten().next() {
+                    *pad = merged(*pad, synth);
+                }
+        }
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
@@ -685,7 +857,10 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse);
+        // At the wheel (`VICTORY_KEYBOARD_DRIVING=1`): W / S gas / brake,
+        // Shift / Ctrl lean, and the mouse buttons the shoulders. One call;
+        // with the switch off it is one atomic load and the pad is unchanged.
+        let stand_in = crate::vehicle::seated(merged(fallback(&keys), mouse), &keys, mouse);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1388,7 +1563,13 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// Pads XInput does not list (a DualSense, a DualShock 4, other HID
+        /// pads), and which of them sits in each slot XInput leaves empty.
+        hid: super::hid::Pads,
+        hid_slots: [Option<u64>; PADS],
         mouse_locked: bool,
+        /// The last locked poll read raw device counts (not cursor deltas).
+        raw_live: bool,
         just_locked: bool,
         toggle_was_down: bool,
         anchor: (i32, i32),
@@ -1403,6 +1584,11 @@ mod host {
                 return;
             }
             self.mouse_locked = locked;
+            if locked {
+                rawmouse::begin();
+            } else {
+                rawmouse::end();
+            }
             CURSOR_LOCKED.store(locked, Ordering::Release);
             if let Some(hwnd) = hwnd {
                 // Prompt the window's UI thread to run WM_SETCURSOR right away
@@ -1416,11 +1602,25 @@ mod host {
             }
         }
 
+        /// Hands the pointer back to the client centre when a raw-look
+        /// session ends. The raw path never calls `SetCursorPos` while it is
+        /// live; without this the hidden pointer could be left at a screen
+        /// edge when the overlay menu or a title menu takes the pointer.
+        fn restore_pointer(&mut self, hwnd: HWND) {
+            if !std::mem::take(&mut self.raw_live) {
+                return;
+            }
+            if let Some((left, top, right, bottom)) = client_rect_screen(hwnd) {
+                let _ = recenter_cursor(left + (right - left) / 2, top + (bottom - top) / 2);
+            }
+        }
+
         fn disarm_mouse(&mut self, hwnd: Option<HWND>, reason: &'static str) {
             if self.mouse_locked {
                 self.set_mouse_locked(false, hwnd);
                 tracing::info!(reason, "mouse look unlocked");
             }
+            self.raw_live = false;
             self.just_locked = false;
             self.mouse_look.reset();
             self.mouse_last_poll = None;
@@ -1429,8 +1629,10 @@ mod host {
         }
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        /// An XInput pad in this slot, or `None` while XInput leaves the
+        /// slot empty.
+        fn xinput(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1441,8 +1643,49 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
-            #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            Some(convert(&state.Gamepad))
+        }
+
+        /// The HID pad in this slot: the one it had while that one is still
+        /// connected, else the oldest one in no slot yet.
+        fn hid(&mut self, slot: usize) -> Option<PadState> {
+            let connected = self.hid.connected();
+            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _)| c == id));
+            let id = kept.or_else(|| {
+                connected
+                    .iter()
+                    .map(|&(id, _)| id)
+                    .find(|id| !self.hid_slots.contains(&Some(*id)))
+            });
+            self.hid_slots[slot] = id;
+            connected.into_iter().find(|&(c, _)| Some(c) == id).map(|(_, pad)| pad)
+        }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+            let mut pad = match self.xinput(slot) {
+                Some(pad) => {
+                    // An XInput pad takes the slot; a HID pad there moves
+                    // to a free one.
+                    self.hid_slots[slot] = None;
+                    pad
+                }
+                None => self.hid(slot)?,
+            };
+            if pad_has_activity(&pad)
+                && !victory_gpu::overlay::feed::menu_open()
+                && !victory_gpu::phone_screen::is_capturing_input()
+                && let Some(hwnd) = foreground_window()
+                && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
+            {
+                let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+                // SAFETY: asynchronous post to our own process's foreground window.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                }
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1492,9 +1735,33 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+            if let Some(id) = self.hid_slots[slot] {
+                self.hid.rumble(id, low, high);
+            }
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
+            // While the overlay menu is open, Free-Cam owns mouse look, or the
+            // in-world phone YouTube app is capturing input, pause GTA mouse-look
+            // recentering so the cursor stays free and never snaps to center.
+            if victory_gpu::overlay::feed::menu_open()
+                || victory_gpu::overlay::feed::freecam_enabled()
+                || victory_gpu::phone_screen::is_capturing_input()
+            {
+                // Raw look leaves the hidden pointer where the device moved
+                // it; hand it back to the client centre once, as the cursor
+                // path kept it, before the menu or Free-Cam uses it.
+                if self.mouse_locked && let Some(hwnd) = foreground_window() {
+                    self.restore_pointer(hwnd);
+                } else {
+                    self.raw_live = false;
+                }
+                rawmouse::pause();
+                self.mouse_look.reset();
+                self.mouse_last_poll = None;
+                self.just_locked = self.mouse_locked;
+                return PadState::default();
+            }
             if !gta_kbm() || !active {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
@@ -1503,6 +1770,10 @@ mod host {
                 self.disarm_mouse(None, "focus lost");
                 return PadState::default();
             };
+            // Register while the KB+M layer is active (not only while locked)
+            // so the sink is ready on the first F2. The sink checks the switch
+            // itself, so `VICTORY_MOUSE_RAW=0` never calls this API.
+            rawmouse::ensure(hwnd as isize);
 
             let key_down = |vk: i32| {
                 // SAFETY: plain async key state query.
@@ -1517,6 +1788,9 @@ mod host {
                 self.set_mouse_locked(next, Some(hwnd));
                 self.just_locked = next;
                 self.mouse_look.reset();
+                if !next {
+                    self.restore_pointer(hwnd);
+                }
                 tracing::info!(locked = next, "mouse look toggled");
             }
             self.toggle_was_down = toggle_down;
@@ -1527,6 +1801,7 @@ mod host {
                 self.set_mouse_locked(false, Some(hwnd));
                 self.just_locked = false;
                 self.mouse_look.reset();
+                self.restore_pointer(hwnd);
                 tracing::info!("mouse look unlocked (menu key)");
             }
 
@@ -1547,19 +1822,35 @@ mod host {
                 .replace(now)
                 .map_or(POLL, |prev| now.saturating_duration_since(prev));
 
-            let (right_x, right_y) = if self.mouse_locked {
+            // Raw Input device counts while the sink is live; cursor deltas
+            // otherwise. Both land in the same `(dx, dy)` tuple, which is
+            // also what the native camera's `add_motion` seam consumes.
+            let raw_counts = if self.mouse_locked {
+                rawmouse::take()
+            } else {
+                None
+            };
+            let mut raw = (0, 0);
+            let (mut right_x, mut right_y) = if self.mouse_locked {
                 let cx = c_left + (c_right - c_left) / 2;
                 let cy = c_top + (c_bottom - c_top) / 2;
                 let (dx, dy) = if self.just_locked {
                     self.just_locked = false;
+                    // One anchor warp per lock, as today: it puts the hidden
+                    // pointer inside the client and gives the cursor fallback
+                    // a current anchor. Raw counts then take over without
+                    // further warps.
                     if let Some(anchor) = recenter_cursor(cx, cy) {
                         self.anchor = anchor;
+                        raw_counts.unwrap_or((0, 0))
                     } else {
                         self.set_mouse_locked(false, Some(hwnd));
                         self.mouse_look.reset();
                         tracing::warn!("mouse look unlocked (cursor warp failed)");
+                        (0, 0)
                     }
-                    (0, 0)
+                } else if let Some((dx, dy)) = raw_counts {
+                    (dx, dy)
                 } else {
                     let dx = pos.x - self.anchor.0;
                     let dy = pos.y - self.anchor.1;
@@ -1577,16 +1868,40 @@ mod host {
                         (0, 0)
                     }
                 };
+                self.raw_live = raw_counts.is_some() && self.mouse_locked;
                 if self.mouse_locked {
+                    raw = (dx, dy);
+                    if dx != 0 || dy != 0 {
+                        // The vehicle camera's `auto` mode holds it free for
+                        // 1.5 s after the mouse moved (`crate::vehicle`).
+                        crate::vehicle::note_mouse_motion();
+                    }
                     self.mouse_look
                         .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
                 } else {
                     (0.0, 0.0)
                 }
             } else {
+                self.raw_live = false;
                 self.mouse_look.reset();
                 (0.0, 0.0)
             };
+
+            // `VICTORY_MOUSE_CAMERA` (requires `VICTORY_KBM_GTA=1`): while the
+            // title asks for its look camera and no wheel or menu may be up,
+            // the raw counts go to the camera hook and the right stick reads
+            // rest. Otherwise the counts stay on the stick as before, and
+            // anything banked is dropped so the view cannot jump later.
+            if self.mouse_locked && super::mousehook::active() {
+                super::mousehook::refresh_radial_wheel_cache();
+                if super::mousehook::camera_live() {
+                    super::mousehook::add_motion(raw.0, raw.1);
+                    right_x = 0.0;
+                    right_y = 0.0;
+                } else {
+                    super::mousehook::clear_motion();
+                }
+            }
 
             let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
@@ -2279,5 +2594,38 @@ mod tests {
         host.lock().unwrap().pads[0] = None;
         hub.poll();
         assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&true));
+    }
+
+    #[test]
+    fn pad_activity_ignores_minor_drift_and_detects_real_input() {
+        assert!(!pad_has_activity(&PadState::default()));
+        assert!(!pad_has_activity(&PadState {
+            left_x: 0.12,
+            left_y: -0.20,
+            right_x: 0.24,
+            left_trigger: 0.10,
+            ..Default::default()
+        }));
+        assert!(pad_has_activity(&PadState {
+            buttons: A,
+            ..Default::default()
+        }));
+        assert!(pad_has_activity(&PadState {
+            left_x: 0.30,
+            ..Default::default()
+        }));
+        assert!(pad_has_activity(&PadState {
+            right_trigger: 0.20,
+            ..Default::default()
+        }));
+
+        #[cfg(windows)]
+        {
+            GAMEPAD_CURSOR_HIDDEN.store(true, Ordering::Release);
+            assert!(cursor_locked());
+            assert!(note_mouse_activity());
+            assert!(!note_mouse_activity());
+            assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
+        }
     }
 }

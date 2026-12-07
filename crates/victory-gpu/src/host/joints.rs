@@ -37,7 +37,9 @@ pub(super) static STATS: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
 struct Joint {
     _allocator: ID3D12CommandAllocator,
     list: ID3D12CommandList,
-    /// The fence value of the submission it was last sent with.
+    /// The host queue index (`crate::queues::GRAPHICS` or `COMPUTE`) it was
+    /// last sent on, and the fence value signalled behind it.
+    queue: usize,
     sent: u64,
 }
 
@@ -50,20 +52,24 @@ static JOINTS: Mutex<Vec<Joint>> = Mutex::new(Vec::new());
 /// The most joints kept: some submissions in the air of a few parts each.
 const MOST: usize = 256;
 
-/// `n` joints' lists for a submission signalled with `value`, each free
-/// (the fence has passed what it was last sent with); new ones are made as
-/// needed. `None` if they cannot be made (the parts then go in calls of
-/// their own).
-pub(super) fn take(host: &Host, n: usize, value: u64) -> Option<Vec<ID3D12CommandList>> {
-    // SAFETY: a plain query of our fence.
-    let done = unsafe { host.fence.GetCompletedValue() };
+/// `n` joints' lists for a submission on host `queue` signalled with `value`,
+/// each free (the queue's fence has passed what it was last sent with); new
+/// ones are made as needed. `None` if they cannot be made (the parts then go
+/// in calls of their own).
+pub(super) fn take(host: &Host, queue: usize, n: usize, value: u64) -> Option<Vec<ID3D12CommandList>> {
+    // SAFETY: plain queries of our two fences.
+    let done = [
+        unsafe { host.fence_of(crate::queues::GRAPHICS).GetCompletedValue() },
+        unsafe { host.fence_of(crate::queues::COMPUTE).GetCompletedValue() },
+    ];
     let mut joints = JOINTS.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::with_capacity(n);
     for joint in joints.iter_mut() {
         if out.len() == n {
             break;
         }
-        if joint.sent <= done {
+        if joint.sent <= done[joint.queue] {
+            joint.queue = queue;
             joint.sent = value;
             out.push(joint.list.clone());
         }
@@ -75,14 +81,14 @@ pub(super) fn take(host: &Host, n: usize, value: u64) -> Option<Vec<ID3D12Comman
             // of their own, and the signal still follows).
             return None;
         }
-        let joint = make(host, value)?;
+        let joint = make(host, queue, value)?;
         out.push(joint.list.clone());
         joints.push(joint);
     }
     Some(out)
 }
 
-fn make(host: &Host, value: u64) -> Option<Joint> {
+fn make(host: &Host, queue: usize, value: u64) -> Option<Joint> {
     // SAFETY: plain creation; the list is recorded and closed here.
     unsafe {
         let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
@@ -90,7 +96,7 @@ fn make(host: &Host, value: u64) -> Option<Joint> {
         super::name(&list, || "victory: joint of parts (a full wait)".to_owned());
         super::place::wait_for_all(host, &list);
         list.Close().ok()?;
-        Some(Joint { _allocator: allocator, list: list.cast().ok()?, sent: value })
+        Some(Joint { _allocator: allocator, list: list.cast().ok()?, queue, sent: value })
     }
 }
 
@@ -165,7 +171,7 @@ mod tests {
         // SAFETY: closed lists; a fence of the test's own, waited for.
         unsafe {
             let done = host.fence.GetCompletedValue();
-            host.send_parts_as(&lists, vec![1, 2], done, true);
+            host.send_parts_as(crate::queues::GRAPHICS, &lists, vec![1, 2], done, true);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             host.queue.Signal(&fence, 1).unwrap();
             while fence.GetCompletedValue() < 1 {

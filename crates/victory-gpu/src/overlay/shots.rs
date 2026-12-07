@@ -52,10 +52,7 @@ fn render(host: &Host, (width, height): (u32, u32), passes: &mut [Pass<'_>]) -> 
     let read = host.read_back_buffer(u64::from(pitch) * u64::from(height)).unwrap();
     let mut painters = Vec::new();
     // SAFETY: an open list, live resources.
-    unsafe {
-        let views = host.target_views();
-        list.list.ClearRenderTargetView(views.rtv(0, Some(&target), None), &[0.0, 0.0, 0.0, 1.0], None);
-    };
+    unsafe { list.list.ClearRenderTargetView(host.rtv(Some(&target), None), &[0.0, 0.0, 0.0, 1.0], None) };
     for (ctx, build) in passes.iter_mut() {
         let mut painter = Painter::new(&host.device).unwrap();
         let ppp = super::pixels_per_point(height, 1.0);
@@ -186,27 +183,29 @@ fn every_tab_is_drawn_and_written() {
         (5_412, Some(0.0)),
     );
     super::feed::publish(
-        "Streaming",
+        "Title streaming (VICTORY_TITLE_STREAM_PROBE)",
         vec![
-            ("Title frames".into(), "31.2 a second".into()),
-            ("Texture level pool".into(), "1840 MB in use of 2048 MB".into()),
-            ("Batch ring".into(), "9.4 begun/s, at most 14 in flight".into()),
+            ("Title frames".into(), "49.2 a second".into()),
+            ("Texture level pool".into(), "2636 MB in use (most 2754, peak 4076) of 6236 MB".into()),
+            ("Batch ring".into(), "14.2 begun/s, 14.0 retired/s, at most 3 in flight, 21 MB in flight or reserved".into()),
+            ("Job lists".into(), "3.2 waiting (most 21), 0.5 issued (most 21), 1.1 to let go, at least 59 free of 64".into()),
+            ("First list".into(), "due yet held at 0% of looks (0 frames), not due yet at 60%".into()),
         ],
     );
     let (width, height) = (1920, 1080);
     for (tab, name) in [
-        (Tab::Stats, "stats"),
-        (Tab::Lighting, "lighting"),
-        (Tab::Switches, "switches"),
-        (Tab::Diagnostics, "tools"),
-        (Tab::Title, "game-settings"),
+        (Tab::Display, "display"),
+        (Tab::Graphics, "graphics"),
+        (Tab::Overlay, "overlay"),
+        (Tab::Dev, "dev"),
     ] {
         let back = egui::Context::default();
         let front = egui::Context::default();
         ui::apply_style(&front);
         front.style_mut(|s| s.animation_time = 0.0);
-        let mut state = MenuState { tab, ..Default::default() };
-        if tab == Tab::Title {
+        let mut state = MenuState::default();
+        state.tab = tab;
+        if tab == Tab::Graphics {
             state.title_edits.push(("directionalShadowQuality", 3));
         }
         let mut draw_back = |ctx: &egui::Context| backdrop(ctx);
@@ -216,14 +215,13 @@ fn every_tab_is_drawn_and_written() {
             ui::menu(ctx, &stats, &mut state, true, &mut actions);
         };
         let rgb = render(host, (width, height), &mut [(&back, &mut draw_back), (&front, &mut draw_front)]);
-        // The centered menu's dusk-plum backdrop covers the middle of the frame
-        // (clearly darker/cooler than the bright sunset sky behind it).
+        // The floating left Vice Glass drawer covers the left third of the frame.
         let at = |x: u32, y: u32| {
             let i = ((y * width + x) * 3) as usize;
             [rgb[i], rgb[i + 1], rgb[i + 2]]
         };
-        let menu = at(width / 2, height / 2);
-        assert!(menu[0] < 180 && menu[1] < 120 && menu[2] < 160, "the menu's dusk-plum backdrop at {menu:?}");
+        let menu = at(width / 6, height / 2);
+        assert!(menu[0] < 120 && menu[1] < 100 && menu[2] < 140, "the drawer's Vice Glass backdrop at {menu:?}");
         if let Some(folder) = &folder {
             std::fs::create_dir_all(folder).unwrap();
             let path = folder.join(format!("overlay-{name}.png"));
@@ -233,50 +231,4 @@ fn every_tab_is_drawn_and_written() {
     }
 }
 
-/// The startup card over the black screen of the title's loading: a warm
-/// start preparing its shaders, a first start compiling pipelines, and the
-/// title reading its data.
-#[test]
-fn the_startup_card_is_drawn_and_written() {
-    let Some(host) = crate::host::host() else {
-        eprintln!("skipping the startup card's pictures: no D3D12 device");
-        return;
-    };
-    let folder = std::env::var_os("VICTORY_OVERLAY_SHOTS").map(std::path::PathBuf::from);
-    let (width, height) = (1920, 1080);
-    let warm = ui::Startup {
-        elapsed: 2.4,
-        shaders: (1_187, 3),
-        shaders_per_s: 640.0,
-        early: (2_950, 4_112),
-        pipelines_ready: 2_310,
-        making: 6,
-        data: 180_000_000,
-        data_per_s: 74e6,
-        draws: 12,
-        opacity: 1.0,
-        ..Default::default()
-    };
-    let cold = ui::Startup { elapsed: 74.0, shaders: (40, 3_820), making: 1_204, pipelines_ready: 1_930, compiled: 1_400, ..warm.clone() };
-    let loading = ui::Startup { elapsed: 14.0, shaders_per_s: 0.0, making: 0, pipelines_ready: 4_112, data: 6_400_000_000, data_per_s: 512e6, ..warm.clone() };
-    for (name, card) in [("startup-warm", warm), ("startup-first", cold), ("startup-loading", loading)] {
-        let front = egui::Context::default();
-        ui::apply_style(&front);
-        let mut draw_front = |ctx: &egui::Context| ui::startup_card(ctx, &card);
-        let rgb = render(host, (width, height), &mut [(&front, &mut draw_front)]);
-        let at = |x: u32, y: u32| {
-            let i = ((y * width + x) * 3) as usize;
-            [rgb[i], rgb[i + 1], rgb[i + 2]]
-        };
-        assert_eq!(at(10, 10), [0, 0, 0], "the rest of the screen is left");
-        assert_eq!(at(width / 2, height - 10), [0, 0, 0], "nothing in the lower middle");
-        let lit = (width * 3 / 4..width).flat_map(|x| (0..height / 4).map(move |y| (x, y))).filter(|&(x, y)| at(x, y)[0] > 120).count();
-        assert!(lit > 300, "the card is drawn in the top right corner: {lit} bright pixels");
-        if let Some(folder) = &folder {
-            std::fs::create_dir_all(folder).unwrap();
-            let path = folder.join(format!("overlay-{name}.png"));
-            std::fs::write(&path, crate::capture::png(width, height, &rgb)).unwrap();
-            eprintln!("written {}", path.display());
-        }
-    }
-}
+

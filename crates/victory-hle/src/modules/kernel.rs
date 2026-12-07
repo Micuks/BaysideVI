@@ -150,8 +150,8 @@ pub extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
     LoadLibraryExW(name, std::ptr::null_mut(), 0)
 }
 
-/// Looks up our implementations behind pseudo handles and applies import
-/// wrappers to matching exports of real modules.
+/// Looks up our implementations behind a pseudo handle; real modules go to
+/// the host.
 pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
     // `NULL` is the process's exe, which for the title is its own image.
     let module = if module.is_null() {
@@ -160,7 +160,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return module_export(module, name, host::get_proc_address);
+        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -182,34 +182,11 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
-fn module_export(
-    module: *mut c_void,
-    name: *const u8,
-    lookup: impl FnOnce(*mut c_void, *const u8) -> *mut c_void,
-) -> *mut c_void {
-    let Some(path) = runtime::image_path(module as usize) else {
-        return host_override(module, name).unwrap_or_else(|| lookup(module, name));
-    };
-    let address = lookup(module, name);
-    let dll = crate::bvh_probe::BUILDER_DLL;
-    if !address.is_null()
-        && (name as usize) >= 0x1_0000
-        && path.file_name().is_some_and(|file| file.eq_ignore_ascii_case(dll))
-    {
-        // SAFETY: a successful named lookup used the title's NUL-terminated name.
-        let name = unsafe { CStr::from_ptr(name.cast()) };
-        if let Ok(name) = name.to_str() {
-            return crate::bvh_probe::wrap_export(dll, name, address as usize) as *mut c_void;
-        }
-    }
-    address
-}
-
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() {
+    if module.is_null() || runtime::image_path(module as usize).is_some() {
         return None;
     }
     let symbol = if (name as usize) < 0x1_0000 {
@@ -260,8 +237,10 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, then exits on the host. A run the menu asked to
+/// restart leaves [`victory_core::restart::AGAIN`] so the launcher knows.
 pub extern "C" fn exit(code: i32) -> ! {
+    let code = victory_core::restart::exit_code(code);
     tracing::warn!(code, from = %host::callers(), "title exits");
     host::exit(code)
 }
@@ -435,26 +414,8 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
 /// "below normal". Six of the title's threads run at "idle", the streaming
 /// pager's among them; on the console they have what the rest of the title
 /// leaves of its cores. A PC's processors are also wanted by other programs
-/// and by our own workers (sixteen when pipelines are made): with every
-/// one of them busy such a thread ran once in four seconds or so, when the
-/// host's scheduler took pity, and the loading that waits for it with it
-/// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
-/// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
-fn title_priority(asked: i32) -> i32 {
-    const IDLE: i32 = -15;
-    const LOWEST: i32 = -2;
-    const BELOW_NORMAL: i32 = -1;
-    match asked {
-        IDLE..=LOWEST => BELOW_NORMAL,
-        other => other,
-    }
-}
-
-/// [`title_priority`].
+/// Passes thread priority requests straight through to the host OS.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -747,19 +708,16 @@ mod host {
 mod tests {
     use super::*;
 
-    /// The title's idle and lowest threads run below normal; the others as
-    /// it sets them.
+    /// Thread priority requests pass straight through to Windows.
     #[test]
-    fn no_title_thread_waits_for_idle_processors() {
-        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
-        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+    fn thread_priority_passes_through() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
             // SAFETY: plain calls on this thread.
             let thread = unsafe { GetCurrentThread() };
             assert_eq!(SetThreadPriority(thread, -15), 1);
             // SAFETY: as above.
-            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+            assert_eq!(unsafe { GetThreadPriority(thread) }, -15);
         })
         .join()
         .unwrap();
@@ -809,56 +767,6 @@ mod tests {
 
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
-    }
-
-    #[test]
-    fn builder_module_name_uses_the_same_export_wrapper_as_import_binding() {
-        use crate::bvh_probe::BuilderWatch;
-        use victory_loader::{ImportResolver, Provenance, Resolution};
-        use victory_pe::ImportSymbol;
-
-        struct Export(usize);
-        impl ImportResolver for Export {
-            fn resolve(&self, _: &str, _: &ImportSymbol) -> Resolution {
-                Resolution::Found {
-                    address: self.0,
-                    provenance: Provenance::Title,
-                }
-            }
-        }
-        extern "system" fn copy(_: usize, _: usize, _: u64, _: u64, _: u32) {}
-
-        let dll = "xBoXbVhBuIlDeR.DlL";
-        let name = c"?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
-        let symbol = ImportSymbol::Name {
-            hint: 0,
-            name: name.to_str().unwrap().into(),
-        };
-        let base = 0x7300_0000_0000usize;
-        runtime::set_image_path(base, &std::path::Path::new("title").join(dll));
-        let module = base as *mut c_void;
-        let raw = copy as *const () as usize;
-        let lookup = |_, _| raw as *mut c_void;
-        let Resolution::Found { address, .. } =
-            (BuilderWatch { inner: &Export(raw) }).resolve(dll, &symbol)
-        else {
-            panic!("the test resolver supplies the builder export");
-        };
-        assert_eq!(
-            module_export(module, name.as_ptr().cast(), lookup) as usize,
-            address
-        );
-        assert_eq!(
-            module_export(module, std::ptr::without_provenance(1), lookup) as usize,
-            raw
-        );
-        assert!(module_export(module, name.as_ptr().cast(), |_, _| std::ptr::null_mut()).is_null());
-        runtime::set_image_path(base, std::path::Path::new("title/Other.dll"));
-        assert_eq!(
-            module_export(module, name.as_ptr().cast(), lookup) as usize,
-            raw
-        );
-        runtime::forget_image(base);
     }
 
     #[cfg(windows)]

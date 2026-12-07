@@ -1,19 +1,20 @@
-//! Series X SDR profiles for the title's PC FidelityFX dispatch.
+//! SDR profiles for the title's PC FidelityFX dispatch: at the Series X
+//! 4K output, and on Series S at the output size the run writes
+//! (`run.rs`, `series_s_output`).
 use anyhow::{Context, Result, ensure};
 use victory_loader::PreparedImage;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
-pub(super) const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
     Native,
-    Ultra,
     Quality,
     Balanced,
     Performance,
+    UltraPerformance,
 }
 
 impl FsrPreset {
@@ -24,7 +25,9 @@ impl FsrPreset {
             Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
                 .map(Some)
                 .with_context(|| {
-                    format!("VICTORY_FSR_4K={name}: expected native, ultra, quality, balanced, performance or 0")
+                    format!(
+                        "VICTORY_FSR_4K={name}: expected native, quality, balanced, performance, ultra-performance or 0"
+                    )
                 }),
             Err(error) => Err(error.into()),
         }
@@ -39,11 +42,13 @@ impl FsrPreset {
 
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
-            "native" | "nativeaa" => Some(Self::Native),
-            "ultra" | "ultraquality" => Some(Self::Ultra),
+            "native" | "nativeaa" | "native_aa" => Some(Self::Native),
             "quality" => Some(Self::Quality),
             "balanced" => Some(Self::Balanced),
             "performance" => Some(Self::Performance),
+            "ultra-performance" | "ultra_performance" | "ultraperformance" => {
+                Some(Self::UltraPerformance)
+            }
             _ => None,
         }
     }
@@ -51,10 +56,10 @@ impl FsrPreset {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Native => "native",
-            Self::Ultra => "ultra",
             Self::Quality => "quality",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
+            Self::UltraPerformance => "ultra-performance",
         }
     }
 
@@ -62,36 +67,39 @@ impl FsrPreset {
     pub(super) fn mode(self) -> u8 {
         match self {
             Self::Native => 0,
-            Self::Ultra => 1,
             Self::Quality => 1,
             Self::Balanced => 2,
             Self::Performance => 3,
+            Self::UltraPerformance => 4,
         }
     }
 
     pub(super) fn render_scale(self) -> f32 {
         match self {
             Self::Native => 1.0,
-            Self::Ultra => 0.77,
             Self::Quality => 2.0 / 3.0,
             Self::Balanced => 1.0 / 1.7,
             Self::Performance => 0.5,
+            Self::UltraPerformance => 1.0 / 3.0,
         }
     }
 
-    fn render_size(self, (width, height): (u32, u32)) -> [u32; 2] {
-        [width, height].map(|size| (size as f32 * self.render_scale()) as u32)
+    /// The size the scene is drawn at for an output of `output`: the
+    /// title's own arithmetic (single precision, cut off).
+    pub(super) fn render_size_for(self, output: [u32; 2]) -> [u32; 2] {
+        output.map(|size| (size as f32 * self.render_scale()) as u32)
+    }
+
+    #[cfg(test)]
+    pub(super) fn render_size(self) -> [u32; 2] {
+        self.render_size_for([3840, 2160])
     }
 }
 
-pub(super) fn prepare_fsr(
-    image: &mut PreparedImage,
-    preset: FsrPreset,
-    output: (u32, u32),
-) -> Result<()> {
+pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "PC FSR is unavailable for this retail game build"
+        "FSR at 4K is unavailable for this retail game build"
     );
     ensure!(
         *field::<16>(image, SDR_MODE)? == STOCK_SDR_MODE,
@@ -152,13 +160,13 @@ pub(super) fn prepare_fsr(
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
+    // (The sizes are said by the caller, which knows the console mode.)
     tracing::info!(
         renderer = 7,
         preset = preset.name(),
         quality = preset.mode(),
-        expected_render = ?preset.render_size(output),
-        requested_output = ?output,
-        "Selected Series X PC FSR profile"
+        scale = preset.render_scale(),
+        "Selected the PC FSR renderer and profile in the title's image"
     );
     Ok(())
 }
@@ -181,11 +189,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fsr_render_size_follows_the_requested_output() {
-        let output = (2560, 1440);
-        assert_eq!(FsrPreset::Quality.render_size(output), [1706, 960]);
-        assert_eq!(FsrPreset::Balanced.render_size(output), [1505, 847]);
-        assert_eq!(FsrPreset::Performance.render_size(output), [1280, 720]);
+    fn render_sizes_follow_the_output_size() {
+        assert_eq!(FsrPreset::from_name("native"), Some(FsrPreset::Native));
+        assert_eq!(FsrPreset::Native.mode(), 0);
+        for (output, quality, balanced, performance) in [
+            ([3840, 2160], [2560, 1440], [2258, 1270], [1920, 1080]),
+            ([2560, 1440], [1706, 960], [1505, 847], [1280, 720]),
+            ([1920, 1080], [1280, 720], [1129, 635], [960, 540]),
+        ] {
+            assert_eq!(FsrPreset::Native.render_size_for(output), output);
+            assert_eq!(FsrPreset::Quality.render_size_for(output), quality);
+            assert_eq!(FsrPreset::Balanced.render_size_for(output), balanced);
+            assert_eq!(FsrPreset::Performance.render_size_for(output), performance);
+        }
     }
 
     #[test]
@@ -195,14 +211,16 @@ mod tests {
         };
         let bytes = std::fs::read(path).unwrap();
         for (preset, size) in [
+            (FsrPreset::Native, [3840, 2160]),
             (FsrPreset::Quality, [2560, 1440]),
             (FsrPreset::Balanced, [2258, 1270]),
             (FsrPreset::Performance, [1920, 1080]),
+            (FsrPreset::UltraPerformance, [1280, 720]),
         ] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();
             let settings = *field::<8>(&mut image, 0x0580_48d4).unwrap();
-            prepare_fsr(&mut image, preset, STOCK_OUTPUT).unwrap();
+            prepare_fsr_4k(&mut image, preset).unwrap();
             assert_eq!(*field::<16>(&mut image, SDR_MODE).unwrap(), STOCK_SDR_MODE);
             assert_eq!(*field::<5>(&mut image, 0x0247_ad4a).unwrap(), scanout);
             assert_eq!(*field::<8>(&mut image, 0x0580_48d4).unwrap(), settings);
@@ -214,7 +232,7 @@ mod tests {
                 *field::<4>(&mut image, 0x028e_f69b).unwrap(),
                 u32::from(preset.mode()).to_le_bytes()
             );
-            assert_eq!(preset.render_size(STOCK_OUTPUT), size);
+            assert_eq!(preset.render_size(), size);
             let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
             let reference = 0x028e_f6ba_u32.wrapping_add_signed(disp);
             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());

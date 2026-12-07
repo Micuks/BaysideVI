@@ -11,8 +11,13 @@
 #               only (frame generation: -FrameGen). The DLL's folder: [paths].fidelityfx_dir in victory.toml or
 #               VICTORY_FIDELITYFX_DIR. The log names the version ("selected PC upscaler"), the sizes at the first
 #               upscaling; the menu's Stats tab (F1) shows it under Upscaler.
-# -Fsr4K        the same profiles; -FsrVersion 3 (the default: FSR 3.1) or 4 (FSR 4.1.2 where AMD's SDK offers it
-#               for the card, FSR 3.1 otherwise). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
+# -Fsr4K        the same profiles; -FsrVersion 4 (the default: FSR 4.1.2 where AMD's SDK offers it for the card,
+#               FSR 3.1 otherwise, said in the log) or 3 (FSR 3.1). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
+# -Dlss         NVIDIA DLSS Super Resolution (quality/balanced/performance -> 4K) via Streamline SDK DLLs in
+#               bin\streamline (or VICTORY_STREAMLINE_DIR / [paths].streamline_dir). Falls back to FSR 3.1 if
+#               not on an NVIDIA RTX GPU.
+# -DlssFrameGen NVIDIA DLSS Frame Generation (+ Reflex, requires RTX 40/50 + Windows HAGS). Use -DlssFgMult 2|3|4
+#               for 2x (RTX 40+) or 3x/4x Multi Frame Generation (RTX 50+). Implies -Dlss quality if no profile given.
 # -FrameGen     with -Fsr3/-Fsr4K: AMD's FSR frame generation, a frame made between each two of the title's
 #               (VICTORY_FSR_FRAMEGEN=1; README.md, "Frame generation"). Needs amd_fidelityfx_framegeneration_dx12.dll
 #               next to the upscaler's DLL, from the same AMD FSR SDK 2.4.0 (Kits\FidelityFX\signedbin); without
@@ -25,6 +30,9 @@
 # -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the
 #               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
 #               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
+# -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
+# -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
+#               (with rumble) whether or not these are given, so Steam Input is not needed.
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -Fast         the renderer patches and switches measured to save time but still off by default:
@@ -89,7 +97,7 @@
 # -Memory       now the default (play-20261128-014526: 94 % of the budget down to 90 %), kept so
 #               old command lines work; VICTORY_POOL_BLOCK_MB=64 and VICTORY_POOL_EVACUATE=0 undo it.
 #               Sparse blocks whose textures a slot holds are also moved into fuller blocks from 80 %
-#               of the budget (VICTORY_POOL_REPACK, on). Before: blocks of 32 MiB instead of 64 (a
+#               of the budget. Before: blocks of 32 MiB instead of 64 (a
 #               texture that lives long holds half as much; the model in pool.rs gives 6 % less of the
 #               card for the same textures) and, from 80 % of the budget up to the policy's line,
 #               blocks under half full emptied of the textures nothing holds and nothing used for 5 s
@@ -116,6 +124,14 @@
 #               (2,000 in 3 s), the rest is what the runs would have compiled.
 #               Do not play while a warm runs: with 10 victory.exe processes or more, the run
 #               neither finds nor keeps what the driver compiled before.
+# -NoAutoWarm   do not warm before playing. By default a play whose pipeline book (what runs with
+#               -Fast/-Cbv created and drew with) is not in the driver's cache for these settings
+#               first runs "victory warm --used" with them, before the title starts, so the title
+#               does not compile pipelines while you play: the switches are part of the translation
+#               key, so a new one (-More @{VICTORY_SHADER_OPT='447'}), a new build or a new driver
+#               warms once, then the plays after it skip it (the book is warm). Nothing is warmed
+#               when no run has drawn yet. -Warm/-WarmAll/-Shaders (their own step) and
+#               VICTORY_BENCH runs (the bench warms its own laps) skip it too.
 # -Shaders      instead of playing, translate every shader into the cache ("victory shaders") with
 #               the very settings the same switches play with: needed before -Warm with -Cbv.
 #               -Exe is not needed with it.
@@ -125,7 +141,12 @@
 #               translator change, so the processes do not each translate the shaders they need.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # -Console      series-x (the default) or series-s: the console model the title sees. It picks its
-#               resolution and memory budgets by it.
+#               resolution and memory budgets by it. With -Fsr3/-Fsr4K (and -FrameGen) on series-s the PC
+#               upscaler replaces the console's own FidelityFX and the output is the console's own,
+#               1920x1080 (quality 1280x720, balanced 1129x635 or performance 960x540 in). Series S mode
+#               takes no larger output: -More @{VICTORY_OUTPUT='2560x1440'} or '3840x2160' is refused with a
+#               message (the title dies while starting with them); '1664x936' and '1280x720' are taken, and
+#               'native' on a larger monitor gives 1920x1080.
 # -Victory      another victory.exe to run with these same settings (an older build, to compare)
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -133,12 +154,17 @@ param(
     [string]$Victory,
     [switch]$Safe,
     [switch]$RayTracing,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr3,
-    [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '3',
+    [ValidateSet('native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Fsr4K,
+    [ValidateSet('native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Fsr3,
+    [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '4',
+    [ValidateSet('native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Dlss,
     [switch]$FrameGen,
+    [switch]$DlssFrameGen,
+    [ValidateSet('2', '3', '4')][string]$DlssFgMult = '2',
     [switch]$Borderless,
     [switch]$SkipIntro,
+    [switch]$DualSense,
+    [switch]$DualShock,
     [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
@@ -150,9 +176,15 @@ param(
     [switch]$NoSoftPages,
     [switch]$Memory,
     [switch]$GpuOpt,
+    [switch]$NoGpuOpt,
+    [switch]$Nvidia,
+    [switch]$NoNvidia,
+    [switch]$PcQuality,
+    [switch]$NoPcQuality,
     [switch]$Log,
     [switch]$StreamLog,
     [switch]$Warm,
+    [switch]$NoAutoWarm,
     [switch]$WarmAll,
     [switch]$Shaders,
     [int]$Jobs = 0,
@@ -165,20 +197,34 @@ if (-not $Safe) {
     if (-not $NoFast) { $Fast = $true }
     if (-not $NoStream) { $Stream = $true }
     if (-not $NoSoftPages) { $SoftPages = $true }
+    if (-not $NoGpuOpt) { $GpuOpt = $true }
+    if (-not $NoPcQuality) { $PcQuality = $true }
 }
 if ($NoFast) { $Fast = $false }
 if ($NoStream) { $Stream = $false }
 if ($NoSoftPages) { $SoftPages = $false }
+if ($NoGpuOpt) { $GpuOpt = $false }
+if ($NoPcQuality) { $PcQuality = $false }
+# Auto-detect NVIDIA GPU unless -Nvidia or -NoNvidia was explicitly passed.
+if (-not $Nvidia -and -not $NoNvidia) {
+    try {
+        $gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop | Where-Object { $_.PNPDeviceID -like 'PCI\VEN_*' })
+        $pick = $null
+        if ($env:VICTORY_D3D12_ADAPTER) {
+            $want = $env:VICTORY_D3D12_ADAPTER.Trim()
+            $pick = $gpus | Where-Object { $_.Name -like "*$want*" } | Select-Object -First 1
+        }
+        if (-not $pick) {
+            $pick = $gpus | Sort-Object -Property @{ Expression = { if ($_.PNPDeviceID -match 'VEN_(10DE|1002)') { 1 } else { 0 } }; Descending = $true }, @{ Expression = { [uint64]$_.AdapterRAM }; Descending = $true } | Select-Object -First 1
+        }
+        if ($pick -and $pick.PNPDeviceID -match 'VEN_10DE') { $Nvidia = $true }
+    } catch {}
+}
+if ($NoNvidia) { $Nvidia = $false }
 if (-not $Warm -and -not $Shaders -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm, -Shaders)."; exit 1 }
 $settings = @{
-    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
-    VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
-    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
-    # A workaround, not a fix: trees and props vanish for a frame in some sessions, and a run without table
-    # templates (tables made slot by slot, as before them) showed none of it. Not shown to be the cause: runs
-    # with them showed none either. Costs the translating threads time. -More @{VICTORY_TABLE_TEMPLATES='1'}: on.
-    VICTORY_TABLE_TEMPLATES = '0'
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY_COPY = '1'
+    VICTORY_AMBIENT = '0.8'
     # The title's own 30 fps cap, for steady pacing while the frame takes more than 33 ms at times.
     # -More @{VICTORY_FRAME_INTERVAL_MS='0'} uncaps it, '16.667' for 60 (also live in the menu).
     VICTORY_FRAME_INTERVAL_MS = '33.333'
@@ -196,26 +242,49 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if ($PcQuality) {
+    $settings.VICTORY_TITLE_QUALITY = 'directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=2,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=1,computeScratchQuality=1'
+    $settings.VICTORY_SMALL_CULL = '1.35'; $settings.VICTORY_LOD_SCALE = '0.85'
+}
 if ($Fsr3) {
     if ($Fsr4K -and $Fsr4K -ne $Fsr3) { Write-Host "-Fsr3 ${Fsr3} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }
     $Fsr4K = $Fsr3; $FsrVersion = '3'
 }
+if ($Dlss) {
+    if ($Fsr4K -and $Fsr4K -ne $Dlss) { Write-Host "-Dlss ${Dlss} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }
+    $Fsr4K = $Dlss
+    $settings.VICTORY_DLSS = '1'
+} elseif ($DlssFrameGen) {
+    if (-not $Fsr4K) { $Fsr4K = 'quality' }
+    $settings.VICTORY_DLSS = '1'
+} else {
+    $settings.VICTORY_DLSS = '0'
+}
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant(); $settings.VICTORY_FSR_VERSION = $FsrVersion }
-if ($FrameGen) {
-    if (-not $Fsr4K) { Write-Host "-FrameGen needs -Fsr3 or -Fsr4K: frame generation takes the PC upscaler's depth and motion vectors."; exit 1 }
-    $settings.VICTORY_FSR_FRAMEGEN = '1'
+if ($DlssFrameGen) {
+    $settings.VICTORY_DLSS_FRAMEGEN = '1'
+    $settings.VICTORY_FSR_FRAMEGEN = '0'
+    $settings.VICTORY_DLSS_FG_MULT = $DlssFgMult
+} else {
+    $settings.VICTORY_DLSS_FRAMEGEN = '0'
+    if ($FrameGen) {
+        if (-not $Fsr4K) { Write-Host "-FrameGen needs -Fsr3 or -Fsr4K: frame generation takes the PC upscaler's depth and motion vectors."; exit 1 }
+        $settings.VICTORY_FSR_FRAMEGEN = '1'
+    }
 }
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
+if ($DualSense) { $settings.VICTORY_DUALSENSE = '1' }
+if ($DualShock) { $settings.VICTORY_DUALSHOCK = '1' }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
-    $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '1024'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
-    $settings.VICTORY_PIPELINE_WAIT_MS = '50'; $settings.VICTORY_PIPELINE_BOOK = '1'
-    $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'
+    $settings.VICTORY_PIPELINE_WAIT_MS = '5'; $settings.VICTORY_PIPELINE_BOOK = '1'
+    $settings.VICTORY_PICKED_WRITES = '2'
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
     $settings.VICTORY_TITLE_PUMP_RETIRE = '1'
@@ -245,10 +314,31 @@ if ($SoftPages) {
 }
 if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
 if ($GpuOpt) {
-    $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
     $settings.VICTORY_JOIN_BARRIERS_MORE = '1'; $settings.VICTORY_JOIN_CLAMP_BARRIERS = '1'
     $settings.VICTORY_TARGET_BARRIERS = '1'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_SUBMIT_PREP = 'full'
+    $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_WINDOWS_BAR_MB = '1024'
+    $settings.VICTORY_SHADER_OPT = '255'; $settings.VICTORY_FAST_MATH = '1'
+    $settings.VICTORY_NATIVE_FP16 = '1'; $settings.VICTORY_MESH_SPLIT = '0'
+    $settings.VICTORY_JOIN_BORROW = '1'
+    $settings.VICTORY_RECOMP = '2'
+    if (-not $RayTracing) { $settings.VICTORY_RT_PRESET = 'nort' }
+}
+if ($Nvidia) {
+    $settings.VICTORY_NVIDIA = '1'; $settings.VICTORY_MESH_SPLIT = '1'
+    $settings.VICTORY_PORT_CBV = '0'; $settings.VICTORY_PORT_CONSTANTS = '0'
+    $settings.VICTORY_SUBMIT_PREP = '0'
+    $settings.VICTORY_RELAY_COPY = '0'
+    $settings.VICTORY_TITLE_CBV_ALIGN = 'all'; $settings.VICTORY_TITLE_RING_PAGES = '96'
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    $settings.VICTORY_CARD_BUFFERS_MB = '1536'; $settings.VICTORY_CARD_WINDOWS_MB = '0'
+    $settings.VICTORY_RIPE_BLOCKS = '0'; $settings.VICTORY_SYNC_FINE = '1'
+    $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    $settings.VICTORY_NONCOHERENT_NO_BACK = '1'
+    $settings.VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    $settings.VICTORY_FRAMEGEN_VERSION = '3'
+} else {
+    $settings.VICTORY_NVIDIA = '0'
 }
 if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + '.log'
@@ -271,7 +361,7 @@ Write-Host "victory.exe: $victory"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not $Warm -and -not $Shaders -and -not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_D3D12_ADAPTER'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
 foreach ($entry in $inherited) { Remove-Item "Env:$($entry.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
@@ -283,6 +373,12 @@ $config = if ($env:VICTORY_CONFIG) { $env:VICTORY_CONFIG } else { Join-Path $PSS
 $ffxNamed = (Test-Path $config) -and (Select-String -Path $config -Pattern '^\s*fidelityfx_dir\s*=' -Quiet)
 if (-not $env:VICTORY_FIDELITYFX_DIR -and -not $ffxNamed -and (Test-Path $ffx)) {
     $env:VICTORY_FIDELITYFX_DIR = (Resolve-Path $ffx).Path
+}
+# The NVIDIA Streamline DLLs (DLSS Super Resolution, DLSS Frame Generation + Reflex): bin\streamline
+$sl = Join-Path $PSScriptRoot '..\bin\streamline'
+$slNamed = (Test-Path $config) -and (Select-String -Path $config -Pattern '^\s*streamline_dir\s*=' -Quiet)
+if (-not $env:VICTORY_STREAMLINE_DIR -and -not $slNamed -and (Test-Path $sl)) {
+    $env:VICTORY_STREAMLINE_DIR = (Resolve-Path $sl).Path
 }
 $discarded = $inherited | Where-Object {
     $_.Name -notin $More.Keys -and -not $_.Value.Equals([Environment]::GetEnvironmentVariable($_.Name))
@@ -300,6 +396,89 @@ try {
     } elseif ($Warm) {
         & $victory warm --used @jobsArg
     } else {
+        # Warm before play: the pipeline book earlier runs wrote (VICTORY_PIPELINE_BOOK=1, -Fast/-Cbv)
+        # names the pipelines they drew with, and "victory warm --used" makes their host pipelines
+        # before the title starts, from the driver's cache, instead of the title compiling them while
+        # you play. There is nothing to ask when no run has drawn anything yet (two files, no
+        # process, as before); otherwise "victory warm --check" says how many of them these settings
+        # have not made, and only then does a warm run. VICTORY_BENCH laps are left alone: the bench
+        # warms its own warm-up laps, and a warm before every lap would only add to that.
+        if (-not $NoAutoWarm -and -not $env:VICTORY_BENCH) {
+            # victory's cache folder (victory-core's Config::load): VICTORY_CACHE_DIR, else
+            # victory.toml's [paths].cache_dir (looked for here), else the user's default.
+            $cache = $env:VICTORY_CACHE_DIR
+            if (-not $cache -and (Test-Path $config)) {
+                # A TOML literal (single-quoted) or basic (double-quoted) string.
+                $named = Select-String -Path $config -Pattern '^\s*cache_dir\s*=\s*(?:"([^"]+)"|''([^'']+)'')' | Select-Object -Last 1
+                if ($named) { $cache = if ($named.Matches[0].Groups[1].Success) { $named.Matches[0].Groups[1].Value } else { $named.Matches[0].Groups[2].Value } }
+            }
+            if (-not $cache) { $cache = Join-Path $env:LOCALAPPDATA 'revictory\cache' }
+            if (-not [System.IO.Path]::IsPathRooted($cache)) { $cache = Join-Path (Get-Location) $cache }
+            $pipes = Join-Path $cache 'pipelines'
+            $book = Join-Path $pipes 'known-pipelines.bin'
+            $early = Join-Path $pipes 'early-pipelines.txt'
+            # Both must hold something: the book is what the title ever created, the early list what
+            # some run drew with ("warm --used" makes nothing without it).
+            if ((Test-Path $book) -and (Get-Item $book).Length -gt 0 -and (Test-Path $early) -and (Get-Item $early).Length -gt 0) {
+                # Only victory can tell whether these settings are warm: the fingerprint hashes the
+                # translator's switches and the driver. Ask it, quietly, and leave the run's logs to
+                # the run (the check would empty VICTORY_LOG_FILE before the title writes it).
+                $savedLog = $env:VICTORY_LOG_FILE
+                $savedStream = $env:VICTORY_DSTORAGE_LOG
+                Remove-Item Env:VICTORY_LOG_FILE, Env:VICTORY_DSTORAGE_LOG -ErrorAction SilentlyContinue
+                try { $answer = @(& $victory warm --check 2>$null) } finally {
+                    if ($savedLog) { $env:VICTORY_LOG_FILE = $savedLog }
+                    if ($savedStream) { $env:VICTORY_DSTORAGE_LOG = $savedStream }
+                }
+                $line = $answer | Where-Object { $_ -like 'CACHE_STATUS *' } | Select-Object -Last 1
+                $missing = $null
+                $fp = $null
+                if ($line) {
+                    $fields = @{}
+                    foreach ($pair in ($line.Substring('CACHE_STATUS '.Length) -split ' +')) {
+                        $at = $pair.IndexOf('=')
+                        if ($at -gt 0) { $fields[$pair.Substring(0, $at)] = $pair.Substring($at + 1) }
+                    }
+                    if ($fields.ContainsKey('used_missing')) { $missing = [int]$fields['used_missing'] }
+                    if ($fields.ContainsKey('fp')) { $fp = $fields['fp'] }
+                }
+                if ($null -eq $missing) {
+                    # No used_missing (an older victory.exe, or no check at all): compare the
+                    # fingerprint the warm writes to warm-done.txt instead. Its lines are
+                    # "<fingerprint>/kept <pipeline>" (older warms wrote "<fingerprint> <pipeline>"):
+                    # count the pipelines the earlier runs drew with that no line under the
+                    # fingerprint has; without a fingerprint, any recorded warm is a warm.
+                    $done = @{}
+                    $recorded = $false
+                    $records = Join-Path $pipes 'warm-done.txt'
+                    if (Test-Path $records) {
+                        foreach ($record in Get-Content -Path $records) {
+                            if ($record -match '^([0-9a-f]{16})(/kept)? ([0-9a-f]{32})$') {
+                                $recorded = $true
+                                if ($fp -and $Matches[1] -eq $fp) { $done[$Matches[3]] = $true }
+                            }
+                        }
+                    }
+                    if ($fp) {
+                        $missing = @(Get-Content -Path $early | Where-Object { $_ -and -not $done.ContainsKey($_) }).Count
+                    } elseif ($recorded) {
+                        $missing = 0
+                    } else {
+                        $missing = 1
+                    }
+                }
+                if ($missing -gt 0) {
+                    Write-Host ("Auto-warm: {0:N0} of the pipelines earlier runs drew with are not made for these settings; warming them before the title starts (scripts\play.ps1 -NoAutoWarm skips this)." -f $missing)
+                    & $victory warm --used @jobsArg
+                    $warmed = $LASTEXITCODE
+                    if ($null -eq $warmed -or $warmed -eq 0) {
+                        Write-Host 'Auto-warm: done; the title starts with them in the driver''s cache.'
+                    } else {
+                        Write-Host ("Auto-warm: failed (exit 0x{0:X8}); the title starts anyway and makes what it needs while playing, and the next play warms again." -f $warmed)
+                    }
+                }
+            }
+        }
         $Exe = (Resolve-Path $Exe).Path
         $consoleArg = @(if ($Console) { '--console', $Console })
         & $victory run $Exe --execute @consoleArg
@@ -322,8 +501,8 @@ try {
             $line = "victory.exe exited with $hex ($how); it was $victory"
             Write-Host $line
             if ($Log) {
-                $stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'")
-                Add-Content -Path $settings.VICTORY_LOG_FILE -Value "$stamp  INFO play.ps1: $line" -Encoding utf8
+                $stamp = (Get-Date).ToString('HH:mm:ss.fff')
+                Add-Content -Path $settings.VICTORY_LOG_FILE -Value "$stamp INFO  [play] $line" -Encoding utf8
             }
         }
     }

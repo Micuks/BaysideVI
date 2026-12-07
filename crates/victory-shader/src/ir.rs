@@ -275,13 +275,17 @@ fn unspill(
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
-    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+    fn parked(
+        inst: &gfx10::Instruction,
+        fields: &Fields,
+        lane_mask: u32,
+    ) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
         if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
             return None;
         }
         let lane = |op: &Operand| match *op {
-            Operand::Const(c @ 128..=191) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 128..=191) => Some((u32::from(c) - 128) & lane_mask),
             _ => None,
         };
         match (inst.name()?, v.dst?, v.src.as_slice()) {
@@ -302,10 +306,11 @@ fn unspill(
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let lane_mask = if wave64 { 63 } else { 31 };
     for inst in list.iter() {
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
-        let park = parked(inst, &fields);
+        let park = parked(inst, &fields, lane_mask);
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
             return Vec::new();
         };

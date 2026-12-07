@@ -175,6 +175,13 @@ pub(super) struct Unlanded {
     seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
 }
 
+impl Unlanded {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+}
+
 /// The copies at their place of flights in the air. (Title memory has what it
 /// took of them, so their declared writes are none that anything reads early.)
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
@@ -261,7 +268,7 @@ fn reads_any(writes: &[(usize, usize, usize)], runs: &[&HostList], steps: bool) 
     let mut all = Vec::new();
     join_ranges(&mut all, writes.iter().map(|w| (w.0, w.1)));
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+        list.deferred_read().copies.iter().any(|step| match step {
             &Step::Host(_, (from, to)) => steps && touches(&all, from, to),
             Step::Refresh(shadow, at, len) if touches(&all, *at, *at + *len) && !shadow.in_place() => {
                 let own = Arc::as_ptr(shadow) as usize;
@@ -326,7 +333,7 @@ fn cut(runs: &[&HostList]) -> Option<usize> {
         let deferred = list.deferred();
         let reads = |step: &Step| match step {
             &Step::Fill(_, src, len, _) => touches(&written, src, src + len),
-            &Step::Copy(dst, src, len, _) => touches(&written, src, src + len) || touches(&written, dst, dst + len),
+            &Step::Copy(dst, src, len) => touches(&written, src, src + len) || touches(&written, dst, dst + len),
             Step::Texture(upload) => {
                 let (at, len) = upload.staging.memory();
                 touches(&written, at, at + len)
@@ -491,7 +498,7 @@ impl Unlanded {
         }
         let (kind, from, to) = match reads {
             &Step::Fill(_, src, len, _) => (FILL, src, src + len),
-            &Step::Copy(_, src, len, _) => (STEP_EARLIER, src, src + len),
+            &Step::Copy(_, src, len) => (STEP_EARLIER, src, src + len),
             Step::Texture(upload) => {
                 let (at, len) = upload.staging.memory();
                 (TEXTURE, at, at + len)

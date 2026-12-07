@@ -17,6 +17,10 @@ pub struct Config {
     pub game_dir: Option<PathBuf>,
     /// Folder containing the PC FidelityFX upscaler for the optional FSR profile.
     pub fidelityfx_dir: Option<PathBuf>,
+    /// Folder containing NVIDIA Streamline SDK DLLs (`sl.interposer.dll`,
+    /// `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `nvngx_dlss*.dll`)
+    /// for optional DLSS Super Resolution and DLSS Frame Generation.
+    pub streamline_dir: Option<PathBuf>,
     /// Root for all derived data. Always outside the repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep (persistent local storage). Never
@@ -40,6 +44,7 @@ struct FileConfig {
 struct FilePaths {
     game_dir: Option<PathBuf>,
     fidelityfx_dir: Option<PathBuf>,
+    streamline_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     #[serde(default)]
@@ -97,19 +102,12 @@ impl Config {
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            streamline_dir: env_path("VICTORY_STREAMLINE_DIR").or(file.streamline_dir),
             cache_dir,
             data_dir,
             test_titles,
             source,
         })
-    }
-
-    /// The game directory, or a helpful error if it is not configured.
-    pub fn require_game_dir(&self) -> Result<&Path> {
-        self.game_dir.as_deref().context(
-            "no game directory configured: set VICTORY_GAME_DIR or [paths].game_dir in \
-             victory.toml (see victory.example.toml)",
-        )
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking the asset policy.

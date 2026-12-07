@@ -1,0 +1,297 @@
+//! Ported from gamingwithhomie/larp callhook.rs (GPL-3.0-or-later), itself
+//! from Darner (TrustNo1).
+//!
+//! Small hooks in the title's code: a function entry turned into a jump to a
+//! thunk of ours (entry hook), whose routine may take the function's return
+//! address so more code of ours runs after it returns (an after stub).
+//!
+//! Why this and not [`crate::detour`]: a detour replaces the entry with a jump
+//! and hands the whole original back as a callable trampoline. Running code
+//! *after* the title function returns would then mean calling that trampoline
+//! from the hook with the function's exact (and, here, unknown) argument and
+//! return ABI. This hook instead keeps the title's own prologue in the thunk:
+//! the title sees the same registers, flags and stack as without it, and the
+//! routine only has to swap the return address on the stack. The trampoline
+//! page comes from [`crate::tls::near`], the same allocator [`crate::detour`]
+//! uses; nothing else is shared.
+//!
+//! The thunk saves every volatile general register, the flags and xmm0-5,
+//! calls a routine of ours with a pointer to the saved general registers
+//! ([`Regs`]), restores everything, runs the bytes it replaced (the entry
+//! hook's prologue) and jumps on to the original code: the title sees the
+//! same registers, flags and stack as without it. The routine runs on a
+//! 16-byte aligned stack with its shadow space.
+//!
+//! A routine may replace [`Regs::ret`] (the return address of the function
+//! being entered) with an [`after_stub`]: the function then returns there,
+//! the stub calls a second routine with the function's `rax` and a slot to
+//! put the real return address in, and returns there with `rax` and xmm0 as
+//! the function left them.
+//!
+//! The title's bytes are checked before anything is written; a different
+//! build is refused and left untouched.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{Result, bail};
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Memory::{
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+/// The general registers as the thunk saved them, lowest address first;
+/// `ret` is the return address on the stack (writable: see the module).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Regs {
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub flags: u64,
+    pub ret: u64,
+}
+
+/// Called before the hooked code, with the saved registers.
+pub type Before = unsafe extern "C" fn(*mut Regs);
+/// Called when a function whose return an [`after_stub`] took returns:
+/// its `rax`, and the slot to write the real return address into.
+pub type After = unsafe extern "C" fn(u64, *mut u64);
+
+/// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
+/// `resume`. Position independent.
+fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    let mut c = vec![
+        0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+    ];
+    c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
+    }
+    c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]: the saved registers
+    c.extend([0x48, 0xB8]);
+    c.extend((before as u64).to_le_bytes()); // mov rax, before
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
+    c.extend([
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D,
+    ]);
+    c.extend(replaced);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+    c
+}
+
+/// The stub a function returns to when a [`Before`] routine took its
+/// return ([`after_stub`]).
+fn after_code(after: usize) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xEC, 0x08, 0x50, 0x48, 0x83, 0xEC, 0x30]; // sub rsp,8; push rax; sub rsp,0x30
+    c.extend([0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20]); // movdqu [rsp+0x20], xmm0
+    c.extend([0x48, 0x89, 0xC1, 0x48, 0x8D, 0x54, 0x24, 0x38]); // mov rcx, rax; lea rdx, [rsp+0x38]
+    c.extend([0x48, 0xB8]);
+    c.extend((after as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0]); // call rax
+    c.extend([0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20]); // movdqu xmm0, [rsp+0x20]
+    c.extend([0x48, 0x83, 0xC4, 0x30, 0x58, 0xC3]); // add rsp,0x30; pop rax; ret
+    c
+}
+
+/// Our code on a fresh page near `near_to`, made executable.
+fn place(near_to: usize, code: &[u8]) -> Result<usize> {
+    if code.len() > 4096 {
+        bail!("hook thunk too large");
+    }
+    let page = crate::tls::near(near_to, 0)?;
+    // SAFETY: a fresh writable page of ours, 4096 bytes.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
+    let mut old = 0;
+    // SAFETY: our page.
+    if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
+        bail!(
+            "VirtualProtect(hook thunk) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(page as usize)
+}
+
+/// Writes `bytes` over the code at `at`.
+///
+/// # Safety
+/// `at..at + bytes.len()` is mapped code no thread is running.
+unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
+    let mut old = 0;
+    // SAFETY: the caller's range.
+    if unsafe { VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        bail!(
+            "VirtualProtect(code) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: writable now; see the caller's promise.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        VirtualProtect(at as _, bytes.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
+    }
+    Ok(())
+}
+
+fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
+    let rel = to as i64 - from_end as i64;
+    match i32::try_from(rel) {
+        Ok(r) => Ok(r.to_le_bytes()),
+        Err(_) => bail!("hook thunk out of rel32 reach"),
+    }
+}
+
+/// Turns the function entry at `entry`, whose first bytes must be
+/// `prologue` (whole instructions, position independent, at least 5
+/// bytes), into a jump to a thunk that runs `before`, then the prologue,
+/// then the function from `entry + prologue.len()`. Refuses (and changes
+/// nothing) if the bytes differ.
+///
+/// # Safety
+/// `entry` is mapped title code that no thread runs yet, and no code jumps
+/// into the middle of the prologue.
+pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
+    if prologue.len() < 5 {
+        bail!(
+            "a prologue of {} bytes has no room for a jump",
+            prologue.len()
+        );
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let thunk = place(
+        entry,
+        &before_thunk(before as usize, prologue, entry + prologue.len()),
+    )?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }
+}
+
+/// The address of a stub that calls `after` (see the module); one per
+/// routine, made once.
+pub fn after_stub(after: After) -> Result<usize> {
+    static MADE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    static NEAR: AtomicUsize = AtomicUsize::new(0);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, stub)) = made.iter().find(|m| m.0 == after as usize) {
+        return Ok(stub);
+    }
+    // Anywhere does: the stub is reached by a return, not a rel32.
+    let near_to = match NEAR.load(Ordering::Relaxed) {
+        0 => after as usize,
+        n => n,
+    };
+    let stub = place(near_to, &after_code(after as usize))?;
+    NEAR.store(stub, Ordering::Relaxed);
+    made.push((after as usize, stub));
+    Ok(stub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENTRY_SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
+    static RETURNED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    static STUB: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn take_return(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { &mut *regs };
+        ENTRY_SEEN.lock().unwrap().push(*r);
+        RETURNS.with(|s| s.borrow_mut().push(r.ret));
+        r.ret = STUB.load(Ordering::Relaxed) as u64;
+    }
+
+    thread_local! {
+        static RETURNS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn returned(rax: u64, slot: *mut u64) {
+        let ret = RETURNS
+            .with(|s| s.borrow_mut().pop())
+            .expect("a taken return");
+        RETURNED.lock().unwrap().push((rax, ret));
+        // SAFETY: the stub's slot.
+        unsafe { *slot = ret };
+    }
+
+    /// Writable code of ours near `to`: `bytes` at its start.
+    fn code_page(to: usize, bytes: &[u8]) -> usize {
+        let page = crate::tls::near(to, 0).unwrap();
+        // SAFETY: our fresh page.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len()) };
+        let mut old = 0;
+        // SAFETY: our page.
+        unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+        page as usize
+    }
+
+    #[test]
+    fn an_entry_hook_sees_the_arguments_and_the_return() {
+        // push rsi; push rdi; push rbx; sub rsp,0x20 | lea rax,[rcx+rdx] |
+        // add rsp,0x20; pop rbx; pop rdi; pop rsi; ret
+        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        let mut code = prologue.to_vec();
+        code.extend([
+            0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3,
+        ]);
+        let entry = code_page(take_return as *const () as usize, &code);
+        STUB.store(after_stub(returned).unwrap(), Ordering::Relaxed);
+        // Wrong bytes: refused, nothing changed.
+        // SAFETY: our page, not running.
+        assert!(
+            unsafe {
+                hook_entry(
+                    entry,
+                    &[0x55, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+                    take_return,
+                )
+            }
+            .is_err()
+        );
+        // SAFETY: as above: refused, so the bytes are as they were.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(entry as *const u8, 7) },
+            &prologue
+        );
+        // SAFETY: our page, not running.
+        unsafe { hook_entry(entry, &prologue, take_return) }.unwrap();
+        // SAFETY: our executable page with that two-argument Win64 routine.
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        ENTRY_SEEN.lock().unwrap().clear();
+        RETURNED.lock().unwrap().clear();
+        assert_eq!(f(40, 2), 42);
+        assert_eq!(f(7, 8), 15);
+        let seen = ENTRY_SEEN.lock().unwrap().clone();
+        assert_eq!((seen[0].rcx, seen[0].rdx), (40, 2));
+        let back = RETURNED.lock().unwrap().clone();
+        assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
+        assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    #[test]
+    fn a_prologue_shorter_than_a_jump_is_refused() {
+        // SAFETY: hook_entry reads the length it is given, then refuses.
+        let short = unsafe { hook_entry(0x1_4000_1000, &[0x55, 0x57, 0x53, 0x48], take_return) };
+        assert!(short.is_err());
+    }
+}

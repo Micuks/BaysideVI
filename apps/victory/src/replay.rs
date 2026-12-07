@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use victory_hle::replay::play::{self, Options};
+use victory_replay::play::{self, Options};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Timing {
@@ -716,8 +716,21 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    if let Ok(host) = victory_shader::emit::host::Host::new(false) {
+        let (lanes, rdna) = host.translation_caps().unwrap_or((64, true));
+        victory_shader::emit::set_host_max_wave(lanes);
+        victory_shader::emit::set_host_rdna(rdna);
+        victory_shader::emit::set_host_nvidia(host.is_nvidia());
+        victory_shader::emit::set_host_native_fp16(host.native_fp16_supported());
+        if victory_shader::emit::hw_bvh_switch()
+            && let Some(guard) = victory_shader::emit::host::enable_amd_bvh(&host.device)
+        {
+            victory_shader::emit::set_host_hw_bvh(guard.opcode);
+        }
+    } else {
+        victory_shader::emit::set_host_max_wave(64);
+        victory_shader::emit::set_host_rdna(true);
+    }
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();

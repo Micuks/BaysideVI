@@ -57,11 +57,6 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
-    /// Non-blocking readiness check. Returns `None` if knowing whether `ask`
-    /// is met requires settling in-flight GPU work via [`Work::met`].
-    fn met_now(ask: &Self::Ask) -> Option<bool> {
-        Some(Self::met(ask))
-    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -529,49 +524,11 @@ impl<W: Work> Lane<W> {
         let Some(&(first, ..)) = heads.first() else {
             return false;
         };
-        // First pass: pick any runnable queue head without settling in-flight
-        // GPU work, so independent queues never stall behind an unresolved
-        // memory wait on another queue.
-        let mut deferred_unknown = false;
-        let ready = heads
-            .iter()
-            .find(|(number, _, ask, shows)| match ask {
-                Some(ask) => match W::met_now(ask) {
-                    Some(ready) => ready,
-                    None => {
-                        deferred_unknown = true;
-                        false
-                    }
-                },
-                // A present comes behind everything given before it.
-                None => !shows || *number == first || !super::forces(),
-            })
-            .or_else(|| {
-                if !deferred_unknown {
-                    return None;
-                }
-                let mut settled_any = false;
-                let picked = heads.iter().find(|(_, _, ask, _)| match ask {
-                    Some(ask) => match W::met_now(ask) {
-                        Some(ready) => ready,
-                        None => {
-                            settled_any = true;
-                            W::met(ask)
-                        }
-                    },
-                    None => false,
-                });
-                if picked.is_some() || !settled_any {
-                    return picked;
-                }
-                // A settle may have satisfied an earlier fence/value head that
-                // was skipped before the settle ran; rescan non-blockingly
-                // before ever falling through to the forced-present path.
-                heads.iter().find(|(number, _, ask, shows)| match ask {
-                    Some(ask) => W::met_now(ask) == Some(true),
-                    None => !shows || *number == first || !super::forces(),
-                })
-            });
+        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
+            Some(ask) => W::met(ask),
+            // A present comes behind everything given before it.
+            None => !shows || *number == first || !super::forces(),
+        });
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
@@ -718,8 +675,9 @@ enum Job {
     /// the parts of it are known when they are; carries its R2 / M4 prep handle.
     Lists(usize, Recordings, std::sync::Arc<crate::host::prep::SubmissionPrep>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
-    /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
+    /// begin in the order (and whether a GPU-satisfied wait or cross-queue
+    /// borrow separates them from the previous part), plus signals behind them.
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<(usize, bool)>, Vec<(usize, u64)>),
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
@@ -829,14 +787,6 @@ impl Work for Job {
         }
     }
 
-    fn met_now(ask: &Ask) -> Option<bool> {
-        match ask {
-            &Ask::Wait(fence, value) => Some(crate::fence::completed(fence as This) >= value),
-            Ask::Value(wait) => super::value_met_now(wait),
-            Ask::Lists(recordings) => Some(recordings.iter().all(|r| r.done())),
-        }
-    }
-
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
     }
@@ -863,7 +813,9 @@ impl Work for Job {
             Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => (lists, order),
             _ => return false,
         };
-        crate::host::will_meet(order.iter().map(|&i| lists[i].host()), wait)
+        // The last of its lists that writes there decides, as for the
+        // lists of the submission the wait is taken along with.
+        order.iter().rev().any(|&i| crate::host::will_meet(lists[i].host(), wait))
     }
 
     fn borrow_on() -> bool {
@@ -944,18 +896,23 @@ impl Work for Job {
             }
             Err(next)
         };
+        let mut wait_on_gpu = false;
         match &next {
             Job::Value(wait) => {
-                let met = wait.met()
-                    || crate::host::late_met_known(wait) == Some(true)
-                    || crate::host::will_meet(hosts(), wait);
-                if !met {
-                    return refused(END_VALUE, next);
+                let already = wait.met() || crate::host::late_met_known(wait) == Some(true);
+                if !already {
+                    if !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                        return refused(END_VALUE, next);
+                    }
+                    wait_on_gpu = true;
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
-                    return refused(END_FENCE, next);
+                if crate::fence::completed(fence as This) < value {
+                    if !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                        return refused(END_FENCE, next);
+                    }
+                    wait_on_gpu = true;
                 }
             }
             Job::Signal(..) => {}
@@ -980,6 +937,7 @@ impl Work for Job {
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => {
                 JOIN_MIXED.set(false);
+                JOIN_NEEDS_WAIT.set(false);
                 (queue, lists, order, Vec::new(), Vec::new())
             }
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
@@ -988,13 +946,17 @@ impl Work for Job {
                 return Err(next);
             }
         };
+        if wait_on_gpu {
+            JOIN_NEEDS_WAIT.set(true);
+        }
         let run = matches!(next, Job::Run(..));
         match next {
             Job::Run(other, more, then) => {
                 if other != queue {
                     JOIN_MIXED.set(true);
                 }
-                parts.push(order.len());
+                let waited = JOIN_NEEDS_WAIT.take() || other != queue;
+                parts.push((order.len(), waited));
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
@@ -1084,6 +1046,7 @@ thread_local! {
     /// Whether the parts joined into the submission being made came from more
     /// than one of the title's queues (the card's stamps, `VICTORY_CARD_SPANS`).
     static JOIN_MIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static JOIN_NEEDS_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Submissions and presents in the line that have not been given to the host
@@ -1366,7 +1329,7 @@ fn jobs_of(this: This, lists: &[This], prep: Option<std::sync::Arc<crate::host::
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
-    let first = lists.iter().position(|&l| crate::list::waits_between_parts(l)).unwrap_or(lists.len());
+    let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
     #[cfg(feature = "diagnostics")]
     crate::capture::op(queue, || {
         let named: Vec<String> = lists
@@ -1445,6 +1408,28 @@ pub(super) fn present(
 }
 
 /// For the frame-rate line.
+/// Per-frame wait breakdown `(empty_ms, thin_ms)` for the 5-second FPS line.
+/// When `reset` is true (non-stats runs where [`line`] is not called), drains
+/// `STOOD` so counters stay scoped to the 1-second window.
+pub(super) fn stood_ms(frames: f64, reset: bool) -> (f64, f64) {
+    let read = |idx: usize| {
+        let us = if reset {
+            STOOD[idx].swap(0, Relaxed)
+        } else {
+            STOOD[idx].load(Relaxed)
+        };
+        us as f64 / 1000.0 / frames
+    };
+    let empty = read(STOOD_EMPTY);
+    let thin = read(STOOD_LISTS);
+    if reset {
+        STOOD[STOOD_FENCE].store(0, Relaxed);
+        STOOD[STOOD_VALUE].store(0, Relaxed);
+        STOOD[STOOD_OTHER].store(0, Relaxed);
+    }
+    (empty, thin)
+}
+
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;

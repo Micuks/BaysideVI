@@ -13,19 +13,21 @@
 //! ERROR_NO_SYSTEM_RESOURCES 995 times. Free physical memory says nothing of
 //! it: that run had 43 GB free afterwards.
 //!
-//! The sweep samples the headroom once a second ([`sample`]):
-//! - under [`LOW`] (8 GiB; `VICTORY_COMMIT_LOW_MB`) the host textures keep
-//!   what is idle for 30 s at most instead of ten minutes; two empty blocks
+//! The sweep samples the headroom ([`sample`]):
+//! - under [`LOW`] (1 GiB; `VICTORY_COMMIT_LOW_MB`) the host textures keep
+//!   what is idle for 60 s at most instead of ten minutes; two empty blocks
 //!   of textures stay instead of up to 64 (2 GB of blocks of 32 MiB), one of
 //!   staging buffers instead of 8 (512 MB), spare scratch chunks up to 128
 //!   MB instead of 1 GiB, 16 spare batch buffers instead of 64;
-//! - under the floor (4 GiB; `VICTORY_COMMIT_FLOOR_MB`; left again 2 GiB
-//!   above it) the valve ([`pressed`], [`valve`]) lets go of every cache
-//!   that can be made again: idle windows of title memory and staging
-//!   buffers after 2 s, idle host textures after 3 s, every empty block,
-//!   spare scratch chunks and batch buffers, finished preludes, the
-//!   translating threads' caches of views, and the heap's free pages. It
-//!   says so once ([`valve`]), then counts in the memory line.
+//! - under the floor (512 MiB; `VICTORY_COMMIT_FLOOR_MB`) for two consecutive
+//!   samples, the valve ([`pressed`], [`valve`]) releases idle windows of
+//!   title memory and staging buffers after 2 s, idle host textures after
+//!   10 s, empty blocks, spare scratch chunks and batch buffers, excess idle
+//!   lists and finished preludes, the translating threads' caches of views,
+//!   and the heap's free pages. Requiring two consecutive samples prevents
+//!   transient dips while Windows expands a system-managed pagefile from
+//!   latching the valve. It disengages at the floor plus 512 MiB (1 GiB by
+//!   default) and reports the bytes reclaimed in the memory line.
 //!
 //! Over the low line nothing changes: kept caches save making and filling
 //! things again (a texture remade is an upload; a window, a copy of up to 4
@@ -33,7 +35,7 @@
 //! allocation.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 const MIB: u64 = 1 << 20;
 
@@ -52,17 +54,17 @@ fn mib_setting(name: &str, default: u64) -> u64 {
 }
 
 /// Under this much commit left the caches of the card's memory keep less
-/// (`VICTORY_COMMIT_LOW_MB`, 8192).
-pub(crate) const LOW: u64 = 8 << 30;
+/// (`VICTORY_COMMIT_LOW_MB`, 1024).
+pub(crate) const LOW: u64 = 1 << 30;
 
 fn low_line() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| mib_setting("VICTORY_COMMIT_LOW_MB", LOW))
 }
 
-/// Under this much commit left the valve lets go of everything that can be
-/// made again (`VICTORY_COMMIT_FLOOR_MB`, 4096).
-pub(crate) const FLOOR: u64 = 4 << 30;
+/// Under this much commit left the valve trims idle caches
+/// (`VICTORY_COMMIT_FLOOR_MB`, 512).
+pub(crate) const FLOOR: u64 = 512 * MIB;
 
 fn floor() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
@@ -71,12 +73,17 @@ fn floor() -> u64 {
 
 /// The valve lets go again only this far above the floor: a value near the
 /// floor does not engage it every second.
-const AGAIN: u64 = 2 << 30;
+const AGAIN: u64 = 512 * MIB;
+
+/// Consecutive samples below `floor` required before engaging the valve,
+/// avoiding false trips during transient Windows dynamic pagefile expansion.
+const ENGAGE_STREAK: u32 = 2;
 
 /// The last sample: commit left in bytes (`u64::MAX`: none yet).
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 static PRESSED: AtomicBool = AtomicBool::new(false);
 static LOW_NOW: AtomicBool = AtomicBool::new(false);
+static BELOW_FLOOR_STREAK: AtomicU32 = AtomicU32::new(0);
 
 /// The commit left, in bytes, from Windows.
 fn commit_left() -> Option<u64> {
@@ -88,18 +95,22 @@ fn commit_left() -> Option<u64> {
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
 }
 
-/// Whether the valve is engaged after a sample of `left` bytes, it having
-/// been `was`: under `floor`, and until `floor` + [`AGAIN`].
-fn next_pressed(was: bool, left: u64, floor: u64) -> bool {
+/// Next `(pressed, streak)` state after a sample of `left` bytes, given prior
+/// `(was, streak)` and `floor`. Engages after [`ENGAGE_STREAK`] consecutive
+/// samples under `floor`, and stays engaged until `floor` + [`AGAIN`].
+fn next_pressed_state(was: bool, streak: u32, left: u64, floor: u64) -> (bool, u32) {
     if was {
-        left < floor + AGAIN
+        let stay = left < floor.saturating_add(AGAIN);
+        (stay, if stay && left < floor { streak.saturating_add(1) } else { 0 })
+    } else if left < floor {
+        let next = streak.saturating_add(1);
+        (next >= ENGAGE_STREAK, next)
     } else {
-        left < floor
+        (false, 0)
     }
 }
 
-/// Samples the commit left (the sweep, once a second). A failed query keeps
-/// the last state.
+/// Samples the commit left during the sweep. A failed query keeps the last state.
 pub(crate) fn sample() {
     if !on() {
         return;
@@ -110,7 +121,9 @@ pub(crate) fn sample() {
     HEADROOM.store(left, Relaxed);
     LOW_NOW.store(left < low_line(), Relaxed);
     let was = PRESSED.load(Relaxed);
-    let now = next_pressed(was, left, floor());
+    let prev_streak = BELOW_FLOOR_STREAK.load(Relaxed);
+    let (now, next_streak) = next_pressed_state(was, prev_streak, left, floor());
+    BELOW_FLOOR_STREAK.store(next_streak, Relaxed);
     if now != was {
         PRESSED.store(now, Relaxed);
         if !now {
@@ -130,19 +143,19 @@ pub(crate) fn low() -> bool {
     on() && LOW_NOW.load(Relaxed)
 }
 
-/// Under the floor: everything that can be made again goes ([`valve`]).
+/// Whether the commit valve is engaged ([`valve`]).
 pub(crate) fn pressed() -> bool {
     on() && PRESSED.load(Relaxed)
 }
 
 /// The longest a cache of the card's memory keeps something idle, in
-/// milliseconds, given what it would keep it for (`kept`): 30 s under
-/// [`LOW`], 3 s under the floor.
+/// milliseconds, given what it would keep it for (`kept`): 60 s under
+/// [`LOW`], 10 s while the valve is engaged.
 pub(crate) fn card_idle_ms(kept: u64) -> u64 {
     if pressed() {
-        kept.min(3_000)
+        kept.min(10_000)
     } else if low() {
-        kept.min(30_000)
+        kept.min(60_000)
     } else {
         kept
     }
@@ -208,11 +221,11 @@ pub(crate) fn valve(release: impl FnOnce()) {
         let left = headroom().unwrap_or(0) / MIB;
         if n == 1 {
             tracing::warn!(
-                "commit valve (VICTORY_COMMIT_VALVE=0: off): {left} MB left to commit, under the floor of {} MB \
-                 (VICTORY_COMMIT_FLOOR_MB): letting go of every cache that can be made again (idle windows and \
-                 staging after 2 s, idle host textures after 3 s, empty blocks, spare scratch and batch buffers, \
-                 finished preludes, the threads' view caches, the heap's free pages) while under {} MB; this \
-                 sweep gave back {} MB private at once (more goes on the sweep's thread); {} MB private now",
+                "commit valve active (VICTORY_COMMIT_VALVE=0: off): {left} MB left to commit, floor {} MB \
+                 (VICTORY_COMMIT_FLOOR_MB): trimming caches (idle windows and staging after 2 s, idle host \
+                 textures after 10 s, empty blocks, spare scratch and batch buffers, excess idle lists and finished \
+                 preludes, the threads' view caches, the heap's free pages) while under {} MB; this \
+                 trim gave back {} MB private; {} MB private now",
                 floor() / MIB,
                 (floor() + AGAIN) / MIB,
                 given / MIB,
@@ -234,8 +247,8 @@ pub(crate) fn line() -> String {
         return "commit valve off (VICTORY_COMMIT_VALVE=0)".into();
     }
     format!(
-        "commit left {} MB (caches of the card's memory keep less under {} MB, the valve lets go of every \
-         cache under {} MB); valve engaged {} times, at {} sweeps, {} MB given back at once",
+        "commit left {} MB (caches of the card's memory keep less under {} MB, the valve engages under {} MB); \
+         valve engaged {} times, at {} sweeps, {} MB given back at once",
         headroom().map_or(0, |b| b / MIB),
         low_line() / MIB,
         floor() / MIB,
@@ -252,14 +265,19 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn the_valve_engages_under_the_floor_and_lets_go_above_it_with_room() {
-        let floor = 4 * GIB;
-        assert!(!next_pressed(false, 5 * GIB, floor));
-        assert!(!next_pressed(false, floor, floor));
-        assert!(next_pressed(false, floor - 1, floor));
-        // Engaged: stays so until 2 GiB above the floor.
-        assert!(next_pressed(true, 5 * GIB, floor));
-        assert!(next_pressed(true, 6 * GIB - 1, floor));
-        assert!(!next_pressed(true, 6 * GIB, floor));
+    fn the_valve_engages_after_two_samples_below_half_gib_and_releases_at_one_gib() {
+        assert_eq!(LOW, GIB);
+        assert_eq!(FLOOR, 512 * MIB);
+        assert_eq!(AGAIN, 512 * MIB);
+        // One transient dip below floor does not latch the valve.
+        assert_eq!(next_pressed_state(false, 0, FLOOR - 1, FLOOR), (false, 1));
+        // Recovery resets the streak.
+        assert_eq!(next_pressed_state(false, 1, FLOOR, FLOOR), (false, 0));
+        // Two consecutive samples below floor engage the valve.
+        assert_eq!(next_pressed_state(false, 1, FLOOR - 1, FLOOR), (true, 2));
+        // Hysteresis holds until floor + AGAIN (1 GiB).
+        assert_eq!(next_pressed_state(true, 2, FLOOR, FLOOR), (true, 0));
+        assert_eq!(next_pressed_state(true, 0, GIB - 1, FLOOR), (true, 0));
+        assert_eq!(next_pressed_state(true, 0, GIB, FLOOR), (false, 0));
     }
 }

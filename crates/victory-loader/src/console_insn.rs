@@ -52,9 +52,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// every vectored handler, and no lighter a wait for it: the emulation does no more than
 /// `pause` either, and the loop looks at its value again after it. On by default;
 /// `VICTORY_PATCH_WAITS=0` emulates each time, as before.
-fn patches_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0"))
+const fn patches_waits() -> bool {
+    true
 }
 
 /// What replaces the 3 bytes of a wait instruction.
@@ -71,13 +70,12 @@ fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
 /// exceptions a second, 2,100 a frame, at five such loops of one function of the title, for
 /// some kilobytes each; ten times what the wait instructions raised. On by default;
 /// `VICTORY_PATCH_CLZERO=0` emulates each time, as before.
-fn patches_clzero() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0"))
+const fn patches_clzero() -> bool {
+    true
 }
 
 /// `jmp rel32` at `at` to `to`, if it reaches.
-pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
+pub fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
     let [a, b, c, d] = rel.to_le_bytes();
     Some([0xe9, a, b, c, d])
@@ -111,10 +109,10 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
 
 /// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
 static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
-pub(crate) const STUBS_LEN: usize = 64 << 10;
+pub const STUBS_LEN: usize = 64 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
-pub(crate) fn near(at: usize) -> Option<usize> {
+pub fn near(at: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
     let at = at & !0xffff;
     (0x10_0000..0x7000_0000).step_by(0x10_0000).flat_map(|d| [at.checked_sub(d), at.checked_add(d)]).flatten().find_map(|place| {
@@ -350,6 +348,14 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     Some(to.min(end))
 }
 
+/// Whether `code`, at the place of an illegal-instruction fault, begins with what a console-only
+/// instruction is replaced by: a jump to a stub (the `clzero` loops, `extrq` / `insertq`), the
+/// two waits' stand-ins ([`wait_patch`]) or the no-operations `clwb` becomes. None of these
+/// raises that fault itself, so a fault found there is one from before they were put there.
+fn replaced_already(code: &[u8]) -> bool {
+    matches!(code, [0xe9, ..] | [0x90, ..] | [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, ..])
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -378,7 +384,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Two threads met at one place: the other one's fault replaced the instruction (in one
+        // store, [`patch`]) after this thread had faulted on it and before it got here. What
+        // stands there now is ours and runs on this CPU: the thread goes back to it. Taken for
+        // another fault, this ended the run twice in some fifty starts while a world loaded
+        // (`0xc000001d` at the place of an `insertq` replaced a second before, the bytes there
+        // already the jump to its stub; 2026-11-30).
+        return if replaced_already(code) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -538,6 +552,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_at_a_place_replaced_meanwhile_is_told_from_another() {
+        // The jump to a stub, the waits' stand-ins, clwb's no-operations.
+        assert!(replaced_already(&[0xe9, 0x2a, 0xea, 0x9c, 0xfa, 0x90]));
+        assert!(replaced_already(&wait_patch(ConsoleOnly::Monitorx).unwrap()));
+        assert!(replaced_already(&wait_patch(ConsoleOnly::Mwaitx).unwrap()));
+        assert!(replaced_already(&[0x90, 0x90, 0x90]));
+        // The instructions themselves, and anything else, are not.
+        assert!(!replaced_already(&[0x0f, 0x01, 0xfa]));
+        assert!(!replaced_already(&[0x0f, 0x0b]));
+        assert!(!replaced_already(&[0xf3, 0x0f, 0x1e, 0xfa]));
+        assert!(!replaced_already(&[]));
+    }
 
     #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {

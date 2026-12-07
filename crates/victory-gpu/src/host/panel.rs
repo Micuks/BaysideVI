@@ -18,20 +18,36 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Host, HostList, transition};
 use crate::overlay::paint::Painter;
-use crate::overlay::ui::{self, Action, MenuState, Startup, Stats, Translators};
+use crate::overlay::ui::{self, Action, MenuState, Stats, Translators};
 use crate::overlay::{self as overlay, input};
 
 /// How often the numbers are taken.
 const EVERY: Duration = Duration::from_millis(250);
 
+/// Asks the title to shut down as its own window's close menu does: a
+/// `WM_SYSCOMMAND` with `SC_CLOSE` on our window, which `lifecycle` turns
+/// into the title's own shutdown — its saves and the pipeline cache — and
+/// ends the process with the run's exit code (the launcher starts the game
+/// again when that is [`victory_core::restart::AGAIN`]).
+fn close_title_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
+    let window = crate::overlay::input::window();
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: a message posted to our own window; no memory is passed.
+    unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0) };
+}
+
 /// Private committed bytes of the current process.
-fn process_private_bytes() -> u64 {
+/// This process's `(working_set_bytes, private_commit_bytes)`.
+fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
 /// CPU brand name from CPUID (`0x80000002..=0x80000004`), trimmed.
@@ -83,7 +99,7 @@ fn gpu_info(host: &Host) -> (String, Option<u64>) {
     .clone()
 }
 
-/// System RAM: `(used_phys, total_phys, used_commit, total_commit)` in bytes.
+/// System RAM: `(total_phys, avail_phys, used_commit, total_commit)` in bytes.
 fn system_memory() -> (u64, u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain sized query.
@@ -94,8 +110,8 @@ fn system_memory() -> (u64, u64, u64, u64) {
         return (0, 0, 0, 0);
     }
     (
-        m.ullTotalPhys.saturating_sub(m.ullAvailPhys),
         m.ullTotalPhys,
+        m.ullAvailPhys,
         m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
         m.ullTotalPageFile,
     )
@@ -105,7 +121,11 @@ fn system_memory() -> (u64, u64, u64, u64) {
 #[derive(Default)]
 struct CpuMeter {
     prev: Vec<(i64, i64)>,
+    /// The game process's busy time (kernel + user, 100 ns).
+    prev_proc: Option<i64>,
     total_pct: f32,
+    /// The game process's share of the processor (percent).
+    proc_pct: f32,
     cores_pct: Vec<f32>,
 }
 
@@ -151,6 +171,7 @@ impl CpuMeter {
             return;
         }
         let now: Vec<(i64, i64)> = buf[..count].iter().map(|p| (p.idle, p.kernel + p.user)).collect();
+        let mut total_span = 0i64;
         if self.prev.len() == count {
             self.cores_pct.clear();
             let mut sum = 0.0f32;
@@ -158,10 +179,30 @@ impl CpuMeter {
                 let busy = busy_pct(before, after);
                 self.cores_pct.push(busy);
                 sum += busy;
+                total_span = total_span.saturating_add((after.1 - before.1).max(0));
             }
             self.total_pct = sum / count as f32;
         }
         self.prev = now;
+        // The game's own share of total processor capacity across all logical
+        // CPUs (`GetProcessTimes` kernel + user 100 ns ticks over `total_span`).
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        // SAFETY: four plain FILETIMEs, filled by the call.
+        let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+        // SAFETY: our own process and sized outputs.
+        let got = unsafe { GetProcessTimes(GetCurrentProcess(), &mut times[0], &mut times[1], &mut times[2], &mut times[3]) };
+        if got != 0 {
+            let ticks = |t: FILETIME| (i64::from(t.dwHighDateTime) << 32) | i64::from(t.dwLowDateTime);
+            let busy = ticks(times[2]) + ticks(times[3]);
+            if let Some(before_busy) = self.prev_proc
+                && total_span > 0
+            {
+                let delta = (busy - before_busy).clamp(0, total_span);
+                self.proc_pct = (delta as f32 * 100.0 / total_span as f32).clamp(0.0, 100.0);
+            }
+            self.prev_proc = Some(busy);
+        }
     }
 }
 
@@ -213,161 +254,106 @@ fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
     Some(f64::from(times[at]))
 }
 
-/// Seconds since this process began.
-fn process_seconds() -> f32 {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    let (mut created, mut ended, mut kernel, mut user, mut now) =
-        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-    // SAFETY: our own process; room for the answers.
-    unsafe {
-        if GetProcessTimes(GetCurrentProcess(), &mut created, &mut ended, &mut kernel, &mut user) == 0 {
-            return 0.0;
-        }
-        GetSystemTimeAsFileTime(&mut now);
-    }
-    ticks(now).saturating_sub(ticks(created)) as f32 / 1e7
+/// Tracks a background pipeline compilation burst for the top-center progress
+/// banner so it starts cleanly at `0 / N`, glides smoothly to `100%`, and fades
+/// out once compilation finishes.
+struct CompileBannerState {
+    active: bool,
+    batch_start_done: u64,
+    last_total: u64,
+    display_frac: f32,
+    finished_at: Option<Instant>,
+    last_sample: Instant,
+    snapshot: Option<ui::PipelineBanner>,
 }
 
-/// How long the startup card takes to go once the title draws its world.
-const STARTUP_FADE: Duration = Duration::from_millis(700);
-/// Draws a frame from which a frame is the title's world, how long they
-/// must last, and how long the card stays at most (longer while pipelines
-/// of ours are still being made, up to the last).
-const WORLD_DRAWS: u64 = 1000;
-const WORLD_FOR: Duration = Duration::from_secs(2);
-const STARTUP_MOST: Duration = Duration::from_secs(90);
-const STARTUP_LAST: Duration = Duration::from_secs(600);
-/// How long the shaders and pipelines must have stopped being prepared,
-/// once they were, before the card goes ([`until_shaders`]).
-const PREPARED_FOR: Duration = Duration::from_secs(2);
-
-/// Whether the startup card goes once shaders are prepared
-/// (`VICTORY_STARTUP_CARD_UNTIL_SHADERS`, on unless `0`: else it stays
-/// until the title draws its world).
-fn until_shaders() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STARTUP_CARD_UNTIL_SHADERS").is_none_or(|v| v != "0"))
-}
-
-/// Whether the card's step is preparing shaders or compiling pipelines
-/// (the first two steps of `overlay::ui::startup_step`).
-fn preparing(s: &Startup) -> bool {
-    s.making > 16 || (s.making > 0 && s.compiled > 0) || s.shaders_per_s > 20.0
-}
-
-/// What the startup card follows, from the first present on.
-struct StartupState {
-    began: Instant,
-    world_since: Option<Instant>,
-    /// Whether shaders or pipelines were seen being prepared, and since when
-    /// they no longer are.
-    prepared: bool,
-    prepared_since: Option<Instant>,
-    ended: Option<Instant>,
-    /// The last look: when, shaders ready, bytes read.
-    last: Option<(Instant, u64, u64)>,
-    /// When egui last ran for it (it animates at 15 a second).
-    last_run: Option<Instant>,
-    info: Startup,
-}
-
-impl StartupState {
-    fn new(now: Instant) -> StartupState {
-        StartupState {
-            began: now,
-            world_since: None,
-            prepared: false,
-            prepared_since: None,
-            ended: None,
-            last: None,
-            last_run: None,
-            info: Startup { opacity: 1.0, elapsed: process_seconds(), ..Default::default() },
+impl CompileBannerState {
+    fn new(now: Instant) -> Self {
+        Self {
+            active: false,
+            batch_start_done: 0,
+            last_total: 0,
+            display_frac: 0.0,
+            finished_at: None,
+            last_sample: now,
+            snapshot: None,
         }
     }
 
-    /// Whether it still shows (fading for a moment once done).
-    fn shown(&self) -> bool {
-        self.ended.is_none_or(|t| t.elapsed() < STARTUP_FADE)
-    }
-
-    /// Takes the numbers it shows; ends once the title has drawn its world
-    /// for a while (`draws` a frame lately).
-    fn update(&mut self, now: Instant, draws: u64, counts: [u64; 4], paths: [[u64; 3]; 4], making: u64) {
-        let (hits, translated) = crate::shader_cache::counts();
-        let data = crate::overlay::feed::data_read();
-        let ready = hits + translated;
-        let info = &mut self.info;
-        if let Some((at, shaders_before, data_before)) = self.last {
-            let dt = (now - at).as_secs_f64().max(1e-3);
-            let smooth = |old: f64, new: f64| old * 0.5 + new * 0.5;
-            info.shaders_per_s = smooth(info.shaders_per_s, ready.saturating_sub(shaders_before) as f64 / dt);
-            info.data_per_s = smooth(info.data_per_s, data.saturating_sub(data_before) as f64 / dt);
+    fn update(&mut self, now: Instant, began: Instant, enabled: bool) -> Option<ui::PipelineBanner> {
+        let dt = now.saturating_duration_since(self.last_sample).as_secs_f32().clamp(0.0, 0.25);
+        self.last_sample = now;
+        if !enabled {
+            self.active = false;
+            self.finished_at = None;
+            self.snapshot = None;
+            return None;
         }
-        self.last = Some((now, ready, data));
-        info.elapsed = process_seconds();
-        info.shaders = (hits, translated);
-        info.early = (counts[2], counts[3]);
-        info.pipelines_ready = counts[0] + counts[1];
-        info.making = making;
-        info.compiled = paths[1][0] + paths[3][0];
-        info.data = data;
-        info.draws = draws;
-        if self.ended.is_some() {
-            return;
-        }
-        if draws >= WORLD_DRAWS {
-            let since = *self.world_since.get_or_insert(now);
-            if now - since >= WORLD_FOR {
-                self.ended = Some(now);
+        let (waiting, _total_queued, total_done) = crate::pipeline::compile_progress();
+        if waiting > 0 {
+            if !self.active {
+                self.active = true;
+                self.batch_start_done = total_done;
+                self.display_frac = 0.0;
             }
+            self.finished_at = None;
+            let done = total_done.saturating_sub(self.batch_start_done);
+            let total = (done + waiting).max(1);
+            self.last_total = total;
+            let target = (done as f32 / total as f32).clamp(0.0, 1.0);
+            let blend = 1.0 - (-dt * 12.0).exp();
+            self.display_frac += (target - self.display_frac) * blend;
+            let banner = ui::PipelineBanner {
+                done,
+                total,
+                remaining: waiting,
+                frac: self.display_frac.clamp(0.0, 1.0),
+                alpha: 1.0,
+                anim_t: now.saturating_duration_since(began).as_secs_f32(),
+            };
+            self.snapshot = Some(banner);
+            return self.snapshot;
+        }
+        if !self.active {
+            self.snapshot = None;
+            return None;
+        }
+        let finished_at = *self.finished_at.get_or_insert(now);
+        let since_done = now.saturating_duration_since(finished_at).as_secs_f32();
+        // Hold at 100% ("PIPELINES READY") for 0.45s, then fade out over 0.45s.
+        const HOLD_SECS: f32 = 0.45;
+        const FADE_SECS: f32 = 0.45;
+        if since_done >= HOLD_SECS + FADE_SECS {
+            self.active = false;
+            self.finished_at = None;
+            self.display_frac = 0.0;
+            self.snapshot = None;
+            return None;
+        }
+        let alpha = if since_done <= HOLD_SECS {
+            1.0
         } else {
-            self.world_since = None;
-        }
-        // Once shaders and pipelines were prepared ("Preparing shaders",
-        // "Compiling pipelines") and that has stopped for a moment, the card
-        // goes: what follows is the title's own loading.
-        if until_shaders() {
-            if preparing(info) {
-                self.prepared = true;
-                self.prepared_since = None;
-            } else if self.prepared {
-                let since = *self.prepared_since.get_or_insert(now);
-                if now - since >= PREPARED_FOR {
-                    self.ended = Some(now);
-                }
-            }
-        }
-        let up = now - self.began;
-        if (up >= STARTUP_MOST && making == 0) || up >= STARTUP_LAST {
-            self.ended = Some(now);
-        }
-        if self.ended.is_some() {
-            tracing::info!(
-                seconds = format_args!("{:.1}", info.elapsed),
-                draws,
-                shaders = ready,
-                translated,
-                pipelines = info.pipelines_ready,
-                data_mb = data / 1_000_000,
-                prepared = self.prepared,
-                "overlay: the startup card goes (shaders prepared, the title draws its world, or it stayed its longest)"
-            );
-        }
-    }
-
-    /// What to show now, faded as it goes.
-    fn now(&self) -> Startup {
-        let mut info = self.info.clone();
-        info.opacity = self.ended.map_or(1.0, |t| 1.0 - t.elapsed().as_secs_f32() / STARTUP_FADE.as_secs_f32());
-        info
+            (1.0 - (since_done - HOLD_SECS) / FADE_SECS).clamp(0.0, 1.0)
+        };
+        let total = total_done.saturating_sub(self.batch_start_done).max(self.last_total).max(1);
+        self.display_frac = 1.0;
+        let banner = ui::PipelineBanner {
+            done: total,
+            total,
+            remaining: 0,
+            frac: 1.0,
+            alpha,
+            anim_t: now.saturating_duration_since(began).as_secs_f32(),
+        };
+        self.snapshot = Some(banner);
+        self.snapshot
     }
 }
 
 /// The panel of a presenter.
 pub(super) struct Panel {
+    log_hitches: bool,
+    previous_present: Option<(Instant, Counters)>,
     began: Instant,
     since: Instant,
     frames: u32,
@@ -387,15 +373,19 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool),
+    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool),
+    speedo_seq: u64,
+    speedo_metric: bool,
     menu: MenuState,
     actions: Vec<Action>,
-    /// The startup card's state, while it is shown (`None` once gone).
-    startup: Option<StartupState>,
     /// Frame generation's rates, from the presenter (`crate::framegen`).
     generation: Option<ui::Generation>,
     /// The frame recording's mark drawn (`crate::flashrec`).
     mark: Option<String>,
+    /// Live top-center pipeline compilation progress banner state.
+    compile_banner: CompileBannerState,
+    /// The runtime's file reads at the last sample.
+    file_reads: Option<crate::overlay::feed::FileReads>,
 }
 
 /// What the frame recording's mark says now (diagnostics builds).
@@ -416,14 +406,19 @@ impl Panel {
         }
     }
 
-    /// Whether anything of the overlay is to be drawn this frame (the
-    /// startup card that is done goes; nothing shown, the last meshes go).
+    /// Whether anything of the overlay is to be drawn this frame (nothing
+    /// shown, the last meshes go).
     pub(super) fn showing(&mut self) -> bool {
-        if self.startup.as_ref().is_some_and(|s| !s.shown()) {
-            self.startup = None;
-        }
-        let shown =
-            overlay::menu_open() || overlay::hud_shown() || self.startup.is_some() || rec_mark().is_some();
+        let banner_on = self
+            .compile_banner
+            .update(Instant::now(), self.began, overlay::pipeline_banner_enabled())
+            .is_some();
+        let shown = overlay::menu_open()
+            || overlay::picker::is_open()
+            || overlay::hud_shown()
+            || overlay::speedo_shown()
+            || banner_on
+            || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
         }
@@ -437,6 +432,8 @@ impl Panel {
             since: now,
             frames: 0,
             last: now,
+            log_hitches: crate::switch::on("VICTORY_PANEL_LOG"),
+            previous_present: None,
             worst: 0.0,
             before: Counters::default(),
             history: VecDeque::new(),
@@ -449,12 +446,15 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false),
+            drawn_for: (0.0, (0, 0), false, false, false, false, false),
+            speedo_seq: 0,
+            speedo_metric: false,
             menu: MenuState::default(),
             actions: Vec::new(),
-            startup: overlay::startup_card().then(|| StartupState::new(now)),
             generation: None,
             mark: None,
+            compile_banner: CompileBannerState::new(now),
+            file_reads: None,
         }
     }
 
@@ -466,12 +466,15 @@ impl Panel {
     /// this call.
     pub(super) fn frame(&mut self, line: bool) {
         input::poll();
+        if self.log_hitches {
+            self.log_present();
+        }
         self.line_frames += 1;
         let line_frames = self.line_frames;
         if line {
             self.line_frames = 0;
         }
-        if !overlay::hud_shown() && !overlay::menu_open() && self.startup.is_none() && rec_mark().is_none() {
+        if !overlay::hud_shown() && !overlay::menu_open() && rec_mark().is_none() {
             self.frames = 0;
             return;
         }
@@ -511,6 +514,29 @@ impl Panel {
         self.sample(host, now, elapsed);
     }
 
+    fn log_present(&mut self) {
+        let now = Instant::now();
+        let frame = crate::frame::current();
+        if input::performance_mark() {
+            tracing::info!(target: "victory_gpu::perf", frame, "PLAYER_MARK");
+        }
+        let counters = Counters::now();
+        if let Some((before, previous)) = self.previous_present.replace((now, counters))
+            && now.duration_since(before) >= Duration::from_millis(150)
+        {
+            let delta = counters.since(previous, 1.0);
+            tracing::info!(
+                target: "victory_gpu::perf",
+                frame,
+                interval_ms = now.duration_since(before).as_secs_f64() * 1e3,
+                submit_work_ms = delta[0] / 1e3,
+                gpu_idle_ms = delta[1] / 1e3,
+                dropped_draws = delta[4] as u64,
+                "SLOW_PRESENT"
+            );
+        }
+    }
+
     /// Takes the numbers: `elapsed` since the last time, over `self.frames`.
     fn sample(&mut self, host: &Host, now: Instant, elapsed: Duration) {
         self.cpu.sample();
@@ -533,14 +559,25 @@ impl Panel {
         let tex_bytes = filled_tex.max(pool_bytes) + crate::tiles::given_total();
         let [buf_bytes, bvh_bytes] = crate::shadow::vram_breakdown();
         let known = rt_bytes + tex_bytes + buf_bytes + bvh_bytes;
-        let (ram_used, ram_total, commit_used, commit_total) = system_memory();
+        let (ram_used, commit) = process_memory();
+        let (ram_total, ram_free, commit_used, commit_total) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
         let (counts, paths) = crate::pipeline::library_counts();
         let made = [counts[0], counts[1], counts[2]];
         let (interval, title_interval) = crate::frame::intervals();
         let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let file_io = crate::overlay::feed::file_reads().map(|r| {
+            let last = self.file_reads.replace(r).unwrap_or(r);
+            let seconds = elapsed.as_secs_f64().max(1e-3);
+            ui::FileIo {
+                active: r.busy_ns.saturating_sub(last.busy_ns) as f64 / 1e9 / seconds,
+                queued: r.queued,
+                mb_per_s: r.bytes.saturating_sub(last.bytes) as f64 / seconds / 1e6,
+            }
+        });
 
         let s = &mut self.stats;
+        s.file_io = file_io;
         s.fps = 1e3 / ms.max(0.001);
         s.frame_ms = ms;
         s.p90_ms = p90;
@@ -558,6 +595,7 @@ impl Panel {
         s.gpu_name = gpu_name;
         s.cpu_name = cpu_name().to_owned();
         s.cpu_pct = self.cpu.total_pct;
+        s.cpu_game_pct = self.cpu.proc_pct;
         s.cores_pct.clone_from(&self.cpu.cores_pct);
         s.vram_local = local.map(|v| (v.CurrentUsage, v.Budget));
         s.vram_reserved = local.map(|v| v.CurrentReservation);
@@ -571,8 +609,9 @@ impl Panel {
             let top: Vec<(String, u64)> = sample.largest.into_iter().filter(|&(_, b)| b >= (16 << 20)).take(3).collect();
             Some((total, top))
         });
-        s.commit = process_private_bytes();
-        (s.ram_used, s.ram_total, s.commit_used, s.commit_total) = (ram_used, ram_total, commit_used, commit_total);
+        s.commit = commit;
+        (s.ram_used, s.ram_total, s.ram_free, s.commit_used, s.commit_total) =
+            (ram_used, ram_total, ram_free, commit_used, commit_total);
         s.texture_queue = crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(load);
         s.texture_uploads = (load(&crate::draw::HEAP_TEXTURES), load(&crate::draw::HEAP_TEXTURE_BYTES));
         s.pipelines_making = crate::pipeline::making();
@@ -583,10 +622,6 @@ impl Panel {
         s.title_interval_ms = title_interval.map(|d| d.as_secs_f64() * 1e3);
         s.history.clone_from(&self.history);
         s.now = t;
-        let (draws, making) = (s.draws, s.pipelines_making);
-        if let Some(startup) = self.startup.as_mut() {
-            startup.update(now, draws, counts, paths, making);
-        }
         self.fresh = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
     }
@@ -644,16 +679,20 @@ impl Panel {
         size: (u32, u32),
         pixels_per_point: f32,
         menu: bool,
+        picker: bool,
         hud: bool,
-        startup: Option<Startup>,
+        speedo: bool,
+        speedo_metric: bool,
     ) {
         let ctx = self.ctx.get_or_insert_with(|| {
             let ctx = egui::Context::default();
             ui::apply_style(&ctx);
             ctx
         });
+        let interactive = menu || picker;
         let points = egui::vec2(size.0 as f32 / pixels_per_point, size.1 as f32 / pixels_per_point);
-        let (events, modifiers) = if menu { Self::events(points) } else { (Vec::new(), egui::Modifiers::default()) };
+        let (events, modifiers) =
+            if interactive { Self::events(points) } else { (Vec::new(), egui::Modifiers::default()) };
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
             time: Some(self.began.elapsed().as_secs_f64()),
@@ -668,34 +707,42 @@ impl Panel {
         let state = &mut self.menu;
         let actions = &mut self.actions;
         let mark = self.mark.as_deref();
+        let banner = self.compile_banner.snapshot;
         let ambient_on = crate::ambient::on();
         let mut closed = false;
         let output = ctx.run(raw, |ctx| {
-            // (Switched off in the menu: gone at once.)
-            if let Some(startup) = &startup
-                && crate::live::STARTUP_CARD.get()
-            {
-                ui::startup_card(ctx, startup);
-            }
             if hud {
                 ui::hud(ctx, stats);
+            }
+            if let Some(ref b) = banner {
+                ui::pipeline_compile_banner(ctx, b, hud);
+            }
+            if speedo {
+                let telemetry = overlay::feed::vehicle_telemetry();
+                if telemetry.in_vehicle {
+                    ui::vehicle_speedo(ctx, &telemetry, speedo_metric);
+                }
             }
             if let Some(text) = mark {
                 ui::rec_mark(ctx, text);
             }
-            if menu && !ui::menu(ctx, stats, state, ambient_on, actions) {
+            if menu && !picker && !ui::menu(ctx, stats, state, ambient_on, actions) {
                 closed = true;
+            }
+            if picker {
+                overlay::picker::draw(ctx);
             }
         });
         if closed {
             overlay::set_menu(false);
         }
-        ui::set_wants_keyboard(menu && ctx.wants_keyboard_input());
+        ui::set_wants_keyboard(interactive && ctx.wants_keyboard_input());
         input::set_cursor(match output.platform_output.cursor_icon {
             egui::CursorIcon::Text => input::Cursor::Text,
             egui::CursorIcon::PointingHand => input::Cursor::Hand,
             egui::CursorIcon::ResizeHorizontal | egui::CursorIcon::ResizeColumn => input::Cursor::SizeWe,
             egui::CursorIcon::ResizeVertical | egui::CursorIcon::ResizeRow => input::Cursor::SizeNs,
+            egui::CursorIcon::ResizeNwSe => input::Cursor::SizeNwSe,
             egui::CursorIcon::Grab | egui::CursorIcon::Grabbing | egui::CursorIcon::Move => input::Cursor::SizeAll,
             _ => input::Cursor::Arrow,
         });
@@ -740,11 +787,15 @@ impl Panel {
     ) -> bool {
         let back = target;
         self.last_size = (width, height);
-        let (menu, hud) = (overlay::menu_open(), overlay::hud_shown());
+        let (menu, picker, hud, speedo) = (
+            overlay::menu_open(),
+            overlay::picker::is_open(),
+            overlay::hud_shown(),
+            overlay::speedo_shown(),
+        );
         if !self.showing() {
             return false;
         }
-        let startup = self.startup.is_some();
         if self.failed {
             return false;
         }
@@ -762,21 +813,26 @@ impl Panel {
             }
         }
         let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
-        let drawn_for = (pixels_per_point, (width, height), menu, startup);
-        // The startup card's bar moves: egui runs for it 15 times a second.
-        let animate = self
-            .startup
-            .as_ref()
-            .is_some_and(|s| s.last_run.is_none_or(|t| t.elapsed() >= Duration::from_millis(66)));
+        let banner_visible = self.compile_banner.snapshot.is_some();
+        let drawn_for = (pixels_per_point, (width, height), menu, picker, hud, speedo, banner_visible);
+        let speedo_seq = if speedo { overlay::feed::vehicle_telemetry_seq() } else { 0 };
+        let speedo_metric = overlay::speedo_metric();
+        let speedo_dirty = speedo && (speedo_seq != self.speedo_seq || speedo_metric != self.speedo_metric);
         let mark = rec_mark();
         let marked = self.mark != mark;
-        if menu || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
+        if menu
+            || picker
+            || self.fresh
+            || speedo_dirty
+            || banner_visible
+            || self.primitives.is_empty()
+            || self.drawn_for != drawn_for
+            || marked
+        {
             self.mark = mark;
-            let card = self.startup.as_mut().map(|s| {
-                s.last_run = Some(Instant::now());
-                s.now()
-            });
-            self.run(host, list, (width, height), pixels_per_point, menu, hud, card);
+            self.speedo_seq = speedo_seq;
+            self.speedo_metric = speedo_metric;
+            self.run(host, list, (width, height), pixels_per_point, menu, picker, hud, speedo, speedo_metric);
             self.drawn_for = drawn_for;
         }
         for action in std::mem::take(&mut self.actions) {
@@ -788,8 +844,7 @@ impl Panel {
         unsafe {
             l.ResourceBarrier(&[transition(back, held, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             if clear {
-                let views = host.target_views();
-                l.ClearRenderTargetView(views.rtv(0, Some(back), None), &[0.0; 4], None);
+                l.ClearRenderTargetView(host.rtv(Some(back), None), &[0.0; 4], None);
             }
         }
         if let Err(e) =
@@ -808,13 +863,18 @@ impl Panel {
     /// Does what the menu asked for.
     fn act(&self, host: &Host, action: Action) {
         match action {
+            Action::Quit => close_title_window(),
+            Action::Restart => {
+                victory_core::restart::request();
+                close_title_window();
+            }
             Action::DumpCounters => {
                 let s = &self.stats;
                 let t = s.translators.unwrap_or_default();
                 tracing::info!(
                     "menu: counters now: {:.1} fps, {:.1} ms a frame (p90 {:.1}, worst {:.0}); card busy {:.0}% ({:.1} ms), submit thread {:.1} ms, \
                      copies {:.1} ms, textures {:.1} ms; translators {:.0} calls in {:.1} ms, {:.1} lists late by {:.1} ms (latest {:.1}); \
-                     video memory {:?} (used, budget), our commit {:.1} GiB, RAM {:.1}/{:.1} GiB; texture queue {:?}; pipelines being made {}, \
+                     video memory {:?} (used, budget), our commit {:.1} GiB, game RAM {:.1}/{:.1} GiB; texture queue {:?}; pipelines being made {}, \
                      made/loaded/early {:?}, shader cache hits/misses {:?}",
                     s.fps,
                     s.frame_ms,

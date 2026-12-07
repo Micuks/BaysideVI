@@ -71,19 +71,6 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Takes a reference through a registry that pins the object until this
-/// call returns. A final release may already be waiting to withdraw it.
-#[cfg(any(windows, test))]
-pub(crate) unsafe fn try_add_ref(this: This) -> bool {
-    // SAFETY: the caller pins the object through the attempted acquisition.
-    unsafe { &*this }
-        .refs
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            if n == 0 { None } else { n.checked_add(1) }
-        })
-        .is_ok()
-}
-
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -145,12 +132,6 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
-    release_boxed_with::<T>(this, |_| {})
-}
-
-/// On final release, withdraw any non-owning references before recovering
-/// the box's unique access to the object.
-pub(crate) fn release_boxed_with<T>(this: This, before_drop: impl FnOnce(This)) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
@@ -165,7 +146,6 @@ pub(crate) fn release_boxed_with<T>(this: This, before_drop: impl FnOnce(This)) 
                     data.remove(&key);
                 }
             }
-            before_drop(this);
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             0
@@ -430,45 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn a_borrowed_reference_cannot_resurrect_a_final_release() {
-        let this = new_test_object();
-        // SAFETY: both the caller and the registry still pin the object.
-        assert!(unsafe { try_add_ref(this) });
-        assert_eq!(release_test_object(this), 1);
-        assert_eq!(release_boxed_with::<Object>(this, |pinned| {
-            // SAFETY: the final release has not withdrawn or dropped it yet.
-            assert!(!unsafe { try_add_ref(pinned) });
-        }), 0);
-    }
-
-    #[test]
-    fn the_final_release_withdraws_the_object_before_drop() {
-        use std::cell::Cell;
-
-        #[repr(C)]
-        struct Registered<'a> {
-            object: Object,
-            listed: &'a Cell<bool>,
-        }
-        impl Drop for Registered<'_> {
-            fn drop(&mut self) {
-                assert!(!self.listed.get());
-            }
-        }
-
-        static TABLE: Table<0> = Table([]);
-        let listed = Cell::new(true);
-        let object = Box::new(Registered { object: Object::new(&TABLE), listed: &listed });
-        let this = Box::into_raw(object).cast::<Object>().cast_const();
-        assert_eq!(add_ref(this), 1);
-        assert_eq!(add_ref(this), 2);
-        assert_eq!(release_boxed_with::<Registered<'_>>(this, |_| unreachable!()), 1);
-        assert!(listed.get());
-        assert_eq!(release_boxed_with::<Registered<'_>>(this, |_| listed.set(false)), 0);
-        assert!(!listed.get());
-    }
-
-    #[test]
     fn private_data_is_scoped_to_object_and_id() {
         let first = new_test_object();
         let second = new_test_object();
@@ -506,51 +447,6 @@ mod tests {
         assert_eq!(get(second, &TAG, &mut size, data.as_mut_ptr()), S_OK);
         assert_eq!(&data[..size as usize], b"bc");
         assert_eq!(release(second), 0);
-    }
-
-    #[test]
-    #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
-    fn benchmark_private_data_release() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const RELEASES: usize = 50_000;
-        for count in [128, 512, 1024] {
-            let live: Vec<_> = (0..count).map(|_| new_test_object()).collect();
-            let set = slot::<extern "system" fn(This, *const Iid, u32, *const u8) -> HRESULT>(
-                live[0], 0x20,
-            );
-            let release = slot::<extern "system" fn(This) -> u32>(live[0], 0x10);
-            for &object in &live {
-                assert_eq!(set(object, &TAG, 1, b"a".as_ptr()), S_OK);
-            }
-            let mut samples = [0.0; 5];
-            for sample in &mut samples {
-                let mut retiring: Vec<_> = (0..256).map(|_| new_test_object()).collect();
-                let retiring_count = retiring.len();
-                let start = Instant::now();
-                for index in 0..RELEASES {
-                    let object = new_test_object();
-                    if index % 4 == 0 {
-                        assert_eq!(set(object, &TAG, 1, b"b".as_ptr()), S_OK);
-                    }
-                    let old = std::mem::replace(&mut retiring[index % retiring_count], object);
-                    black_box(release(black_box(old)));
-                }
-                *sample = start.elapsed().as_secs_f64() * 1e9 / RELEASES as f64;
-                for object in retiring {
-                    assert_eq!(release(object), 0);
-                }
-            }
-            samples.sort_by(f64::total_cmp);
-            println!(
-                "{count:4} live entries: {:8.1} ns/object (median)",
-                samples[2]
-            );
-            for object in live {
-                assert_eq!(release(object), 0);
-            }
-        }
     }
 
     #[test]

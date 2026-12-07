@@ -28,8 +28,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
-pub(crate) const BUILDER_DLL: &str = "XboxBvhBuilder.dll";
-
 /// The builder's exports the probe wraps, in [`ORIGINAL`]'s order.
 const NAMES: [&str; 3] = [
     "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z",
@@ -87,23 +85,12 @@ struct BatchedDesc2 {
     extra: u64,
 }
 
-/// `D3D12_RAYTRACING_GEOMETRY_DESC`.
+/// `D3D12_RAYTRACING_GEOMETRY_DESC` (triangles; AABBs share the start).
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct GeometryDesc {
     kind: u32,
     flags: u32,
-    data: GeometryData,
-}
-
-#[repr(C)]
-union GeometryData {
-    triangles: TrianglesDesc,
-    aabbs: AabbsDesc,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TrianglesDesc {
     transform: u64,
     index_format: u32,
     vertex_format: u32,
@@ -112,19 +99,6 @@ struct TrianglesDesc {
     index_buffer: u64,
     vertex_start: u64,
     vertex_stride: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct AabbsDesc {
-    count: u64,
-    start: u64,
-    stride: u64,
-}
-
-enum Geometry {
-    Triangles(TrianglesDesc),
-    Aabbs(AabbsDesc),
 }
 
 const _: () = assert!(size_of::<Inputs>() == 24);
@@ -140,7 +114,6 @@ const FAST_BUILD: u32 = 0x8;
 const MINIMIZE_MEMORY: u32 = 0x10;
 const PERFORM_UPDATE: u32 = 0x20;
 const TRIANGLES: u32 = 0;
-const AABBS: u32 = 1;
 /// `DXGI_FORMAT_UNKNOWN`: a geometry without indices.
 const NO_INDICES: u32 = 0;
 
@@ -178,7 +151,7 @@ struct Counts {
 
 impl Counts {
     /// Adds one build.
-    fn build(&mut self, desc: &BuildDesc, geometries: &[Geometry], postbuild: u32) {
+    fn build(&mut self, desc: &BuildDesc, geometries: &[GeometryDesc], postbuild: u32) {
         let i = &desc.inputs;
         let refit = i.flags & PERFORM_UPDATE != 0;
         if i.kind == TOP {
@@ -197,12 +170,12 @@ impl Counts {
             self.geometries += u64::from(i.count);
             let mut triangles = 0;
             for g in geometries {
-                match g {
-                    Geometry::Triangles(g) => {
-                        let n = if g.index_format == NO_INDICES { g.vertex_count } else { g.index_count };
-                        triangles += u64::from(n / 3);
-                    }
-                    Geometry::Aabbs(g) => self.aabbs += g.count,
+                if g.kind == TRIANGLES {
+                    let n = if g.index_format == NO_INDICES { g.vertex_count } else { g.index_count };
+                    triangles += u64::from(n / 3);
+                } else {
+                    // The AABB count is the first word after the flags.
+                    self.aabbs += g.transform;
                 }
             }
             self.triangles += triangles;
@@ -303,7 +276,7 @@ fn line(c: &Counts, frames: f64) -> String {
 ///
 /// `i` is a description the title passes, whose pointers are valid for the
 /// call.
-unsafe fn geometries(i: &Inputs) -> Vec<Geometry> {
+unsafe fn geometries(i: &Inputs) -> Vec<GeometryDesc> {
     if i.kind == TOP || i.descs == 0 || i.count > 1 << 20 {
         return Vec::new();
     }
@@ -311,30 +284,13 @@ unsafe fn geometries(i: &Inputs) -> Vec<Geometry> {
     // SAFETY: per the contract, `count` descriptions or pointers to them.
     unsafe {
         match i.layout {
-            0 => (0..n)
-                .filter_map(|k| geometry((i.descs as *const GeometryDesc).add(k)))
-                .collect(),
+            0 => std::slice::from_raw_parts(i.descs as *const GeometryDesc, n).to_vec(),
             1 => std::slice::from_raw_parts(i.descs as *const *const GeometryDesc, n)
                 .iter()
-                .filter_map(|&p| geometry(p))
+                .filter(|p| !p.is_null())
+                .map(|&p| *p)
                 .collect(),
             _ => Vec::new(),
-        }
-    }
-}
-
-/// Read only the member the title initialized, after checking the tag.
-/// `desc` must be null or point to a live native geometry description.
-unsafe fn geometry(desc: *const GeometryDesc) -> Option<Geometry> {
-    if desc.is_null() {
-        return None;
-    }
-    // SAFETY: the tag is initialized and determines which member is valid.
-    unsafe {
-        match (&raw const (*desc).kind).read() {
-            TRIANGLES => Some(Geometry::Triangles((&raw const (*desc).data.triangles).read())),
-            AABBS => Some(Geometry::Aabbs((&raw const (*desc).data.aabbs).read())),
-            _ => None,
         }
     }
 }
@@ -352,10 +308,7 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
         for d in all {
             // SAFETY: as above.
             let g = unsafe { geometries(&d.desc.inputs) };
-            seen.extend(g.iter().filter_map(|g| match g {
-                Geometry::Triangles(g) => Some((g.vertex_format, g.index_format)),
-                Geometry::Aabbs(_) => None,
-            }));
+            seen.extend(g.iter().filter(|g| g.kind == TRIANGLES).map(|g| (g.vertex_format, g.index_format)));
             each.push((d.desc, g, d.postbuild_count));
         }
         tally(|c, formats| {
@@ -375,7 +328,7 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
             }
         });
     }
-    let original = ORIGINAL[0].load(Ordering::Acquire);
+    let original = ORIGINAL[0].load(Ordering::Relaxed);
     // SAFETY: the DLL's export of this signature, bound before the title ran.
     let f: BuildFn = unsafe { std::mem::transmute::<usize, BuildFn>(original) };
     f(this, list, count, descs)
@@ -383,7 +336,7 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
 
 extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     tally(|c, _| c.copies[(mode as usize).min(2)] += 1);
-    let original = ORIGINAL[1].load(Ordering::Acquire);
+    let original = ORIGINAL[1].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: CopyFn = unsafe { std::mem::transmute::<usize, CopyFn>(original) };
     f(this, list, dest, source, mode)
@@ -394,28 +347,22 @@ extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const
         c.rehydrate_calls += 1;
         c.rehydrated += u64::from(count);
     });
-    let original = ORIGINAL[2].load(Ordering::Acquire);
+    let original = ORIGINAL[2].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: RehydrateFn = unsafe { std::mem::transmute::<usize, RehydrateFn>(original) };
     f(this, list, count, descs, sizes)
 }
 
-/// Shared selection for named imports and named lookups of title exports.
-pub(crate) fn wrap_export(dll: &str, name: &str, address: usize) -> usize {
-    if address == 0 || !dll.eq_ignore_ascii_case(BUILDER_DLL) {
-        return address;
-    }
-    // The probe counts the title's original arguments, then calls the
-    // size guard, which in turn calls the DLL.
-    #[cfg(windows)]
-    let address = victory_gpu::dxr::hook(name, address).unwrap_or(address);
-    if !on() {
+/// Our wrapper of export `name` of `dll` found at `address`, if the probe
+/// wraps it.
+fn wrap(dll: &str, name: &str, address: usize) -> usize {
+    if !on() || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") {
         return address;
     }
     let Some(i) = NAMES.iter().position(|n| *n == name) else {
         return address;
     };
-    ORIGINAL[i].store(address, Ordering::Release);
+    ORIGINAL[i].store(address, Ordering::Relaxed);
     tracing::info!(export = name, "structure builder (VICTORY_BVH_PROBE): the title's calls of this export are counted");
     match i {
         0 => build as BuildFn as usize,
@@ -424,12 +371,13 @@ pub(crate) fn wrap_export(dll: &str, name: &str, address: usize) -> usize {
     }
 }
 
-/// Applies the builder's size guard and probe to imports from title DLLs.
-pub struct BuilderWatch<'a> {
+/// Resolves through `inner`, binding the title's imports of the builder's
+/// entry points to the wrappers above when the probe is on.
+pub struct BuilderProbe<'a> {
     pub inner: &'a dyn ImportResolver,
 }
 
-impl ImportResolver for BuilderWatch<'_> {
+impl ImportResolver for BuilderProbe<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         match (self.inner.resolve(dll, symbol), symbol) {
             (
@@ -439,7 +387,7 @@ impl ImportResolver for BuilderWatch<'_> {
                 },
                 ImportSymbol::Name { name, .. },
             ) => Resolution::Found {
-                address: wrap_export(dll, name, address),
+                address: wrap(dll, name, address),
                 provenance: Provenance::Title,
             },
             (found, _) => found,
@@ -451,8 +399,10 @@ impl ImportResolver for BuilderWatch<'_> {
 mod tests {
     use super::*;
 
-    fn triangles(index_format: u32, index_count: u32, vertex_count: u32) -> TrianglesDesc {
-        TrianglesDesc {
+    fn triangles(index_format: u32, index_count: u32, vertex_count: u32) -> GeometryDesc {
+        GeometryDesc {
+            kind: TRIANGLES,
+            flags: 0,
             transform: 0,
             index_format,
             vertex_format: 6,
@@ -477,10 +427,7 @@ mod tests {
     fn builds_are_counted_by_level_and_kind() {
         let mut c = Counts::default();
         // A bottom level of two geometries, one indexed (R16), one not.
-        let g = [
-            Geometry::Triangles(triangles(57, 300, 50)),
-            Geometry::Triangles(triangles(NO_INDICES, 0, 30)),
-        ];
+        let g = [triangles(57, 300, 50), triangles(NO_INDICES, 0, 30)];
         c.build(&desc(1, ALLOW_UPDATE | FAST_TRACE, 2, 0x100, 0), &g, 1);
         // Its refit in place, and one from another structure.
         c.build(&desc(1, ALLOW_UPDATE | PERFORM_UPDATE, 2, 0x100, 0x100), &g, 0);
@@ -502,12 +449,7 @@ mod tests {
 
     #[test]
     fn geometry_descriptions_are_read_in_both_layouts() {
-        let native = |count| GeometryDesc {
-            kind: TRIANGLES,
-            flags: 0,
-            data: GeometryData { triangles: triangles(57, count, count) },
-        };
-        let g = [native(3), native(6)];
+        let g = [triangles(57, 3, 3), triangles(57, 6, 6)];
         let mut i = Inputs { kind: 1, flags: 0, count: 2, layout: 0, descs: g.as_ptr() as u64 };
         // SAFETY: pointers to live descriptions.
         assert_eq!(unsafe { geometries(&i) }.len(), 2);
@@ -517,7 +459,7 @@ mod tests {
         // SAFETY: as above; the null one is skipped.
         let read = unsafe { geometries(&i) };
         assert_eq!(read.len(), 1);
-        assert!(matches!(&read[0], Geometry::Triangles(g) if g.index_count == 6));
+        assert_eq!(read[0].index_count, 6);
         // A top level's are instance descriptions on the card: not read.
         i.kind = TOP;
         // SAFETY: not read.
@@ -525,82 +467,12 @@ mod tests {
     }
 
     #[test]
-    fn aabb_geometries_only_read_the_initialized_union_member() {
-        let mut raw = [const { std::mem::MaybeUninit::<GeometryDesc>::uninit() }; 2];
-        let first = raw[0].as_mut_ptr();
-        let second = raw[1].as_mut_ptr();
-        // SAFETY: initialize just the native tag, flags and active AABB
-        // member. An unknown tag has no member that the probe can read.
-        unsafe {
-            (&raw mut (*first).kind).write(AABBS);
-            (&raw mut (*first).flags).write(0);
-            (&raw mut (*first).data.aabbs).write(AabbsDesc { count: 42, start: 0x4000, stride: 24 });
-            (&raw mut (*second).kind).write(99);
-            (&raw mut (*second).flags).write(0);
-        }
-        let pointers = [first, second, std::ptr::null_mut()];
-        for (layout, count, descs) in [(0, 2, first as u64), (1, 3, pointers.as_ptr() as u64)] {
-            let mut build = desc(1, 0, count, 0x100, 0);
-            build.inputs.layout = layout;
-            build.inputs.descs = descs;
-            // SAFETY: the supplied records remain live for the snapshot.
-            let read = unsafe { geometries(&build.inputs) };
-            assert!(matches!(&read[..], [Geometry::Aabbs(g)] if g.count == 42));
-            let mut counts = Counts::default();
-            counts.build(&build, &read, 0);
-            assert_eq!((counts.aabbs, counts.triangles), (42, 0));
-        }
-    }
-
-    #[test]
     fn only_the_builders_entry_points_are_wrapped() {
-        assert_eq!(wrap_export("Other.dll", NAMES[0], 0x1234), 0x1234);
-        assert_eq!(wrap_export(BUILDER_DLL, "?Other@@", 0x1234), 0x1234);
-        assert_eq!(wrap_export(BUILDER_DLL, NAMES[0], 0), 0);
-    }
-
-    #[test]
-    fn named_title_imports_put_the_probe_outside_the_size_guard() {
-        struct Export(Resolution);
-        impl ImportResolver for Export {
-            fn resolve(&self, _: &str, _: &ImportSymbol) -> Resolution {
-                self.0
-            }
+        // (The probe is off in tests unless asked: nothing is wrapped.)
+        if !on() {
+            assert_eq!(wrap("XboxBvhBuilder.dll", NAMES[0], 0x1234), 0x1234);
         }
-        extern "system" fn real(_: usize, _: usize, _: u32, _: *const BatchedDesc2) {}
-        let raw = real as BuildFn as usize;
-        #[cfg(windows)]
-        let guarded = victory_gpu::dxr::hook(NAMES[0], raw).unwrap_or(raw);
-        #[cfg(not(windows))]
-        let guarded = raw;
-        let title = |address| Resolution::Found {
-            address,
-            provenance: Provenance::Title,
-        };
-        let symbol = ImportSymbol::Name {
-            hint: 0,
-            name: NAMES[0].into(),
-        };
-        let exports = Export(title(raw));
-        let resolver = BuilderWatch { inner: &exports };
-        let wrapped = resolver.resolve("xboxBVHBuilder.DLL", &symbol);
-        if on() {
-            assert_eq!(wrapped, title(build as BuildFn as usize));
-            assert_eq!(ORIGINAL[0].load(Ordering::Acquire), guarded);
-        } else {
-            assert_eq!(wrapped, title(guarded));
-        }
-        assert_eq!(
-            resolver.resolve(BUILDER_DLL, &ImportSymbol::Ordinal(1)),
-            title(raw)
-        );
-        let host = Resolution::Found {
-            address: raw,
-            provenance: Provenance::Host,
-        };
-        assert_eq!(
-            BuilderWatch { inner: &Export(host) }.resolve(BUILDER_DLL, &symbol),
-            host
-        );
+        assert_eq!(wrap("Other.dll", NAMES[0], 0x1234), 0x1234);
+        assert_eq!(wrap("XboxBvhBuilder.dll", "?Other@@", 0x1234), 0x1234);
     }
 }

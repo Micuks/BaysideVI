@@ -6,13 +6,12 @@
 use std::collections::HashSet;
 
 use super::host::{Dispatch, Host, Root, View};
+use super::wave64_test_ir::{assert_cndmask_lane_bits, native_of};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
 use crate::{ShaderError, io, ir, resource, structure};
-
-const S_ENDPGM: u32 = 0xBF81_0000;
 
 /// 64 threads in one console wave. Each thread t holds the bit `1 << (t >> 1)`; the threads
 /// below s0 (a root constant) OR theirs over the wave inside `if (t < s0) { ... }` and store
@@ -42,55 +41,6 @@ fn program(skip: u32) -> NativeProgram {
 /// root constants in s0..s3 and a raw UAV's descriptor in s[8:11], then `body`.
 fn native(body: &[u32]) -> NativeProgram {
     native_of(body, true, 64)
-}
-
-/// The same for a console of 32-lane waves when `wave64` is not set, with `threads` threads.
-fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
-    let mut words = vec![
-        0xBE85_0380, // s_mov_b32 s5, 0
-        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
-        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
-    ];
-    words.extend_from_slice(body);
-    words.push(S_ENDPGM);
-    NativeProgram {
-        stage: HwStage::Cs,
-        wave64,
-        vgprs: 16,
-        layout: vec![
-            RootParam {
-                root: RootType::Constants,
-                table_offset_dwords: 0,
-                sgprs: 4,
-                base_register: 0,
-                user_data: 0,
-                slot: 0,
-            },
-            RootParam {
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                sgprs: 1,
-                base_register: 0,
-                user_data: 4,
-                slot: 1,
-            },
-        ],
-        used: vec![UsedResource {
-            kind: ResourceType::Uav,
-            root: RootType::Table,
-            table_offset_dwords: 0,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 4,
-            user_data: 4,
-            slot: 1,
-        }],
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
-            threads: [threads, 1, 1],
-        }),
-        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-    }
 }
 
 /// `program()` for a host of 32-lane waves, with the branches closing `wide` taken wave-wide.
@@ -528,7 +478,11 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     // ... and the lowering names the block, around which that branch is the one to widen
     let needs = lower::take_needs();
     let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::branches_around(&st, &needs), Some(vec![branch]));
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    assert_eq!(
+        lower::branches_around(&p, &st, &res, &needs),
+        Some(vec![branch])
+    );
     // (taken, past the body, when every lane's bit is clear)
     assert_eq!(st.wave_any[branch], Some(false));
     // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
@@ -687,7 +641,11 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
         per_lane.err()
     );
     let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::branches_around(&st, &lower::take_needs()), Some(vec![branch]));
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    assert_eq!(
+        lower::branches_around(&p, &st, &res, &lower::take_needs()),
+        Some(vec![branch])
+    );
     let shader = lowered(&native, &p, &HashSet::from([branch])).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1439,4 +1397,63 @@ fn console_threads_of_multidimensional_groups_are_one_each() {
         }
     }
     eprintln!("ran on the hardware device: {ran:#?}");
+}
+
+/// A console wave64 compute program relaxed to host waves of 32 (`halves` without `exchange`)
+/// that selects per lane with `v_cndmask_b32_e64` on an untracked 64-bit scalar mask (`s[0:1]`).
+/// Lanes 32..63 run with `waveGetLaneIndex() == 0..31`, so `lane_bit` must use `console_lane()`
+/// (reading `hi` from `s1`) rather than `waveGetLaneIndex()` (which always reads `lo` from `s0`).
+#[test]
+fn relaxed_wave32_cndmask_reads_console_lane_bit() {
+    let cases = [("with_intra_half_dpp", true), ("standalone_cndmask", false)];
+    let masks = [
+        (0x0000_0000u32, 0xFFFF_FFFFu32),
+        (0xAAAA_5555u32, 0x0F0F_F0F0u32),
+        (0xFFFF_FFFFu32, 0x0000_0000u32),
+    ];
+    for (label, with_dpp) in cases {
+        let mut body = vec![0xBF8C_C07F]; // s_waitcnt lgkmcnt(0)
+        if with_dpp {
+            body.extend_from_slice(&[
+                0x7E06_02FA, // v_mov_b32_dpp v3, v0 quad_perm:[0,1,2,3]
+                0xFF00_E400,
+            ]);
+        }
+        body.extend_from_slice(&[
+            0xD501_0001,
+            0x0001_0481, // v_cndmask_b32_e64 v1, 1, 2, s[0:1]
+            0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 1 << 8 | 2, // buffer_store_dword v1, v2, s[8:11], 0 offen
+        ]);
+        let native = native(&body);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        assert!(
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "v_cndmask_b32"),
+            "{label}: expected v_cndmask_b32 in IR"
+        );
+        let shader =
+            lowered(&native, &p, &HashSet::new()).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_eq!(flag_wave(&native), Some(32), "{label}");
+        assert_cndmask_lane_bits(&shader.dxil);
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut shader.dxil.clone())
+                .expect("DXIL validation failed");
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (s0, s1) in masks {
+            if let Some(out) = whole_uav(&shader, [s0, s1], 64) {
+                let mask = u64::from(s0) | (u64::from(s1) << 32);
+                let want: Vec<u32> = (0..64u32).map(|t| 1 + (((mask >> t) & 1) as u32)).collect();
+                assert_eq!(out, want, "{label}: mask=({s0:#010x}, {s1:#010x})");
+            }
+        }
+    }
 }

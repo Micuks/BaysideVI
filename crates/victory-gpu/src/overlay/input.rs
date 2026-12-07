@@ -44,6 +44,11 @@ const MOUSE_LEAVE: u32 = 0x02A3;
 static QUEUE: Mutex<Vec<(Raw, Mods)>> = Mutex::new(Vec::new());
 /// The window messages come from.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// The window the title's messages come from (`0` before one is made).
+pub(crate) fn window() -> windows_sys::Win32::Foundation::HWND {
+    WINDOW.load(Relaxed) as windows_sys::Win32::Foundation::HWND
+}
+
 /// A message has come through [`message`]: the keys are taken there.
 static SEEN: AtomicBool = AtomicBool::new(false);
 /// A high surrogate waiting for its low half.
@@ -61,6 +66,7 @@ pub(crate) enum Cursor {
     SizeWe = 3,
     SizeNs = 4,
     SizeAll = 5,
+    SizeNwSe = 6,
 }
 
 pub(crate) fn set_cursor(cursor: Cursor) {
@@ -74,6 +80,7 @@ fn cursor_id() -> windows_sys::core::PCWSTR {
         3 => IDC_SIZEWE,
         4 => IDC_SIZENS,
         5 => IDC_SIZEALL,
+        6 => IDC_SIZENWSE,
         _ => IDC_ARROW,
     }
 }
@@ -128,24 +135,33 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         if vk == VK_F1 || vk == VK_F3 {
             if key_down && !repeat {
                 if vk == VK_F1 {
-                    super::set_menu(!super::captured());
+                    if !super::picker::is_open() {
+                        super::set_menu(!super::menu_open());
+                    }
                 } else {
                     super::toggle_hud();
                 }
             }
             return Some(0);
         }
-        if !super::captured() {
+        if !super::overlay_active() {
             return None;
         }
         if key_down && vk == VK_ESCAPE && !super::ui::wants_keyboard() {
-            super::set_menu(false);
+            if super::picker::is_open() {
+                super::picker::cancel();
+            } else {
+                super::set_menu(false);
+            }
             return Some(0);
+        }
+        if !super::captured() {
+            return None;
         }
         push(Raw::Key { vk, pressed: key_down, repeat }, mods());
         return Some(0);
     }
-    if !super::captured() {
+    if !super::overlay_active() {
         return None;
     }
     match msg {
@@ -186,6 +202,9 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             Some(0)
         }
         WM_CHAR => {
+            if !super::captured() {
+                return None;
+            }
             let unit = wparam as u16;
             if (0xD800..0xDC00).contains(&unit) {
                 HIGH.store(unit, Relaxed);
@@ -201,10 +220,18 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
             Some(0)
         }
-        WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR | WM_UNICHAR | WM_HOTKEY | WM_APPCOMMAND => Some(0),
+        WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR | WM_UNICHAR | WM_HOTKEY | WM_APPCOMMAND => {
+            if super::captured() { Some(0) } else { None }
+        }
         // Raw input must still be let go of by the system.
         // SAFETY: the window's own message, answered as the system would.
-        WM_INPUT => Some(unsafe { DefWindowProcW(window, msg, wparam, lparam) }),
+        WM_INPUT => {
+            if super::captured() {
+                Some(unsafe { DefWindowProcW(window, msg, wparam, lparam) })
+            } else {
+                None
+            }
+        }
         WM_SETCURSOR if lparam as u32 & 0xFFFF == HTCLIENT => {
             // SAFETY: a system cursor, set on the window's thread.
             unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id())) };
@@ -255,8 +282,9 @@ pub(crate) fn poll() {
             continue;
         }
         match (i, down) {
-            (0, true) => super::set_menu(!super::captured()),
+            (0, true) if !super::picker::is_open() => super::set_menu(!super::menu_open()),
             (1, true) => super::toggle_hud(),
+            (2, true) if super::picker::is_open() => super::picker::cancel(),
             (2, true) if super::captured() => super::set_menu(false),
             (3, _) if super::captured() => {
                 let at = cursor_share(hwnd);
@@ -285,6 +313,15 @@ fn mods_async() -> Mods {
 }
 
 /// The foreground window if it is one of this process's.
+/// True once per unmodified F4 press while the game is foreground.
+pub(crate) fn performance_mark() -> bool {
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: plain key-state queries.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_F4)) } < 0;
+    let pressed = down && unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } >= 0;
+    !DOWN.swap(down, Relaxed) && pressed && foreground().is_some()
+}
+
 fn foreground() -> Option<HWND> {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.

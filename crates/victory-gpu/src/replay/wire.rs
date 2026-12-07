@@ -6,6 +6,10 @@
 pub const VERSION: u32 = 1;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
+/// Debug name of our indirect argument-clamp pipeline (matched by `victory-replay`).
+pub const CLAMP: &str = "victory: argument clamp";
+/// Debug name of our card-memory compare pipeline (matched by `victory-replay`).
+pub const COMPARE: &str = "victory: card compare";
 
 /// Why bytes could not be read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,6 +478,13 @@ wire_enum! {
         1 Placed { heap: u32, offset: u64 },
         /// A swap chain's buffer.
         2 BackBuffer {},
+        /// A reserved resource (`CreateReservedResource`): no memory of its
+        /// own, only tiles of heaps mapped into it. The regions mapped by
+        /// the time the frame was written, in the order `UpdateTileMappings`
+        /// took them, each `[subresource, x, y, z, tiles, use_box, width,
+        /// height, depth, unmapped]`; the replay maps them to heaps of its
+        /// own, so the card reads the same tiles through the same layout.
+        3 Reserved { regions: Vec<[u32; 10]> },
     }
 }
 
@@ -625,7 +636,7 @@ impl Frame {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
 
     fn there_and_back<T: Wire + PartialEq + std::fmt::Debug>(x: &T) {
@@ -661,7 +672,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn every_command() -> Vec<Cmd> {
+    pub fn every_command() -> Vec<Cmd> {
         let placed = Loc::Placed {
             res: 5,
             offset: 512,

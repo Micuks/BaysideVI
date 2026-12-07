@@ -276,6 +276,9 @@ mod tests {
 
     #[test]
     fn a_dump_of_this_process_is_written_with_its_threads() {
+        // A dump suspends every thread: no test may be in `LoadLibraryEx`
+        // then (it would hold the loader lock the dump needs).
+        let _quiet_loads = crate::TEST_LOAD_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let blocked = std::sync::Arc::new(std::sync::Barrier::new(2));
         let other = blocked.clone();
@@ -297,3 +300,4 @@ mod tests {
         assert!(types.contains(&3), "{types:?}");
     }
 }
+

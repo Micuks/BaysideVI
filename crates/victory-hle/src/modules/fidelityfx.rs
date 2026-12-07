@@ -19,6 +19,13 @@
 //! generation of our own (`VICTORY_FSR_FRAMEGEN`, `victory_gpu::framegen`)
 //! takes each upscaling's depth, motion vectors and camera values for its
 //! prepare pass, recorded right behind it on the title's list.
+//!
+//! FSR 4's own exposure and the pre-exposure it is told can be changed
+//! (`VICTORY_FSR_AUTO_EXPOSURE`, `VICTORY_FSR_PRE_EXPOSURE`; each off without
+//! it) from lobomfz/VIctory-xmem PR #442 (GPL-3.0, head 66ca20c). There, FSR
+//! 4's INT8 build (RDNA 3) rendered shade at about half its brightness; made
+//! without its own exposure, or given a pre-exposure of 0.25, the shade came
+//! back level. RDNA 4 was not verified there, so both stay off by default.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -52,8 +59,11 @@ const HOST_BACKEND: u64 = 2;
 const GET_VERSIONS: u64 = 4;
 const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
+const GET_GPU_MEMORY_USAGE: u64 = 0x1_0008;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
+const GET_JITTER_OFFSET: u64 = 0x1_0005;
 const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
 
 #[repr(C)]
@@ -137,6 +147,43 @@ struct MemoryUsageWithDevice {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuMemoryUsageQuery {
+    header: Header,
+    usage: *mut [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GetRenderResolution {
+    header: Header,
+    display_width: u32,
+    display_height: u32,
+    quality_mode: u32,
+    out_render_width: *mut u32,
+    out_render_height: *mut u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GetJitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out_phase_count: *mut i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GetJitterOffset {
+    header: Header,
+    index: i32,
+    phase_count: i32,
+    out_x: *mut f32,
+    out_y: *mut f32,
+}
+
+#[repr(C)]
 struct ProviderVersion {
     header: Header,
     id: u64,
@@ -186,6 +233,24 @@ unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
 
 static HOST: OnceLock<Host> = OnceLock::new();
+
+/// Active NVIDIA DLSS Super Resolution backend (when `VICTORY_DLSS=1`).
+struct DlssProvider {
+    quality_mode: u8,
+}
+
+struct DlssContext {
+    live: Mutex<bool>,
+    first_dispatch: std::sync::Once,
+    flags: u32,
+    max_render: [u32; 2],
+    max_output: [u32; 2],
+}
+
+static DLSS: OnceLock<DlssProvider> = OnceLock::new();
+static DLSS_CONTEXTS: Mutex<BTreeMap<usize, Arc<DlssContext>>> = Mutex::new(BTreeMap::new());
+static NEXT_DLSS_HANDLE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0xD155_0001);
 struct Context {
     // Serializes recording and destruction for this particular temporal history.
     live: Mutex<bool>,
@@ -421,9 +486,57 @@ pub fn saved_setting(key: &str) -> Option<String> {
     victory_gpu::overlay::saved_setting(key)
 }
 
-/// Whether the host's FidelityFX serves the title's.
+/// Configures the NVIDIA Streamline SDK directory before host GPU creation.
+pub fn configure_streamline_dir(dir: Option<&Path>) {
+    victory_gpu::dlss::configure_dir(dir);
+}
+
+/// Whether `VICTORY_DLSS=1` was requested in the environment.
+pub fn dlss_requested() -> bool {
+    victory_gpu::dlss::dlss_requested()
+}
+
+/// Whether `sl.interposer.dll` is present in `explicit` or standard locations.
+pub fn find_streamline_dir(explicit: Option<&Path>) -> Option<std::path::PathBuf> {
+    victory_gpu::dlss::find_streamline_dir(explicit)
+}
+
+/// Select NVIDIA DLSS Super Resolution (via Streamline SDK) as the upscaler
+/// backend serving the title's `amd_fidelityfx_loader_xbox.dll` calls.
+///
+/// Must be called before the host GPU singleton initializes or right before
+/// the import registry is built. Returns `Err` if the host GPU is not NVIDIA
+/// or Streamline / DLSS failed to initialize so the caller can fall back to
+/// AMD FSR 3.1.
+pub fn use_dlss(streamline_dir: Option<&Path>, quality_mode: u8) -> Result<(), String> {
+    if HOST.get().is_some() || DLSS.get().is_some() {
+        return Err(String::from("upscaler provider already initialized"));
+    }
+    victory_gpu::dlss::configure_dir(streamline_dir);
+    // Ensure the host D3D12 device is created now (which calls
+    // `victory_gpu::dlss::init_for_device` while `VICTORY_DLSS=1`).
+    let _device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
+    if !victory_gpu::dlss::dlss_ready() {
+        return Err(String::from(
+            "NVIDIA DLSS did not initialize (requires an NVIDIA RTX GPU and Streamline SDK DLLs)",
+        ));
+    }
+    DLSS.set(DlssProvider { quality_mode })
+        .map_err(|_| String::from("DLSS provider already initialized"))?;
+    let ver = victory_gpu::dlss::dlss_version_label();
+    tracing::info!(
+        version = ver,
+        quality_mode,
+        fg = victory_gpu::dlss::fg_ready(),
+        "NVIDIA DLSS: selected PC upscaler (in place of the title's console FidelityFX)"
+    );
+    victory_gpu::overlay::set_upscaler(format!("NVIDIA DLSS {ver} (Streamline)"));
+    Ok(())
+}
+
+/// Whether the host's FidelityFX or NVIDIA DLSS serves the title's upscaler.
 pub fn serving() -> bool {
-    HOST.get().is_some()
+    HOST.get().is_some() || DLSS.get().is_some()
 }
 
 fn load(dir: &Path, wanted: FsrVersion) -> Result<(Host, String), String> {
@@ -621,11 +734,146 @@ fn host_state(state: u32) -> Option<u32> {
     })
 }
 
+/// The upscaler's own exposure: a creation flag the title sets (its flags are
+/// 0x29: HDR, inverted depth, own exposure).
+const AUTO_EXPOSURE: u32 = 0x20;
+
+/// `VICTORY_FSR_AUTO_EXPOSURE=0`: the host's upscaler is made without its own
+/// exposure, which the title asks for. FSR 4's INT8 build (RDNA 3) works its
+/// input out with it and the shade comes out at about half its brightness;
+/// without it, at 1 (or with the pre-exposure below), it comes out at 80-90%.
+/// Unset, empty or `1`: off; anything else is ignored, said why.
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_AUTO_EXPOSURE").ok();
+        match auto_exposure_off(set.as_deref()) {
+            Some(true) => {
+                tracing::info!("FidelityFX: the upscaler is made without its own exposure (VICTORY_FSR_AUTO_EXPOSURE=0)");
+                true
+            }
+            Some(false) => false,
+            None => {
+                tracing::warn!(
+                    value = set.as_deref().unwrap_or(""),
+                    "VICTORY_FSR_AUTO_EXPOSURE ignored: only 0 turns the upscaler's own exposure off"
+                );
+                false
+            }
+        }
+    })
+}
+
+/// What `VICTORY_FSR_AUTO_EXPOSURE` says: `Some(true)` for `0` (made without
+/// its own exposure), `Some(false)` for unset, empty or `1`, `None` for a
+/// value it does not take (said why by [`without_auto_exposure`]).
+fn auto_exposure_off(set: Option<&str>) -> Option<bool> {
+    match set.map(str::trim) {
+        None | Some("" | "1") => Some(false),
+        Some("0") => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// `VICTORY_FSR_PRE_EXPOSURE=<value>`: the pre-exposure every upscaling
+/// tells the host, in place of the title's (it sends 1). The upscaler divides
+/// its input by it and multiplies its output by it again, so the picture keeps
+/// its level; below 1 it works on brighter values, which FSR 4's INT8 build
+/// keeps more of in the shade (0.25 with `VICTORY_FSR_AUTO_EXPOSURE=0`: the
+/// shade as without FSR). Unset or empty: the title's own; a value that is not
+/// a number above 0 is ignored, said why.
+fn pre_exposure() -> Option<f32> {
+    static PRE: OnceLock<Option<f32>> = OnceLock::new();
+    *PRE.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_PRE_EXPOSURE").ok();
+        if set.as_deref().unwrap_or("").trim().is_empty() {
+            return None;
+        }
+        let pre = pre_exposure_value(set.as_deref());
+        match pre {
+            Some(pre) => tracing::info!(pre, "FidelityFX: pre-exposure set (VICTORY_FSR_PRE_EXPOSURE)"),
+            None => tracing::warn!(
+                value = set.as_deref().unwrap_or("").trim(),
+                "VICTORY_FSR_PRE_EXPOSURE ignored: it takes a number above 0 (0 does not turn it off); the title's own is kept"
+            ),
+        }
+        pre
+    })
+}
+
+/// `spec` as a pre-exposure: a finite number above 0; unset or empty is
+/// `None` (the title's own).
+fn pre_exposure_value(spec: Option<&str>) -> Option<f32> {
+    spec?.trim().parse::<f32>().ok().filter(|pre| pre.is_finite() && *pre > 0.0)
+}
+
+fn halton(mut index: i32, base: i32) -> f32 {
+    let mut f = 1.0f32;
+    let mut r = 0.0f32;
+    while index > 0 {
+        f /= base as f32;
+        r += f * (index % base) as f32;
+        index /= base;
+    }
+    r
+}
+
+fn dlss_render_resolution(display_w: u32, display_h: u32, quality_mode: u32) -> (u32, u32) {
+    let scale = match quality_mode {
+        0 => 1.0f32,        // NativeAA / DLAA
+        1 => 2.0 / 3.0,     // Quality (1.5x)
+        2 => 1.0 / 1.7,     // Balanced (1.7x)
+        3 => 0.5,           // Performance (2.0x)
+        4 => 1.0 / 3.0,     // Ultra Performance (3.0x)
+        _ => 2.0 / 3.0,
+    };
+    let w = ((display_w as f32 * scale) as u32).max(1);
+    let h = ((display_h as f32 * scale) as u32).max(1);
+    (w, h)
+}
+
 extern "C" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
     memory: *const c_void,
 ) -> u32 {
+    if DLSS.get().is_some() && HOST.get().is_none() {
+        if context.is_null() || desc.is_null() {
+            return PARAMETER;
+        }
+        // SAFETY: the title passes a chain of descriptions.
+        let kind = unsafe { (*desc).kind };
+        if kind != CREATE_UPSCALE {
+            once!(
+                warn,
+                kind = format_args!("{kind:#x}"),
+                "NVIDIA DLSS: only the upscaler runs on the host; another effect was refused"
+            );
+            return NO_PROVIDER;
+        }
+        // SAFETY: an upscaler description, by its type.
+        let create = unsafe { desc.cast::<CreateUpscale>().read() };
+        let handle = NEXT_DLSS_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: `context` is non-null output slot for the opaque handle.
+        unsafe { *context = handle as *mut c_void };
+        DLSS_CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            handle,
+            Arc::new(DlssContext {
+                live: Mutex::new(true),
+                first_dispatch: std::sync::Once::new(),
+                flags: create.flags,
+                max_render: create.max_render,
+                max_output: create.max_output,
+            }),
+        );
+        tracing::info!(
+            render = ?create.max_render,
+            output = ?create.max_output,
+            flags = format_args!("{:#x}", create.flags),
+            "NVIDIA DLSS: upscaler context on the host"
+        );
+        return OK;
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -644,6 +892,9 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
+    if without_auto_exposure() {
+        upscale.flags &= !AUTO_EXPOSURE;
+    }
     let mut backend = Box::new(Backend {
         header: Header {
             kind: HOST_BACKEND,
@@ -721,6 +972,29 @@ extern "C" fn ffxCreateContext(
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    if DLSS.get().is_some() && HOST.get().is_none() {
+        if context.is_null() {
+            return PARAMETER;
+        }
+        // SAFETY: the title passes its opaque context slot.
+        let handle = unsafe { *context } as usize;
+        let ctx = DLSS_CONTEXTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        let Some(ctx) = ctx else { return PARAMETER };
+        let mut live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
+        if !*live {
+            return PARAMETER;
+        }
+        victory_gpu::external::finish_submitted();
+        *live = false;
+        DLSS_CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+        // SAFETY: clearing the released handle slot.
+        unsafe { *context = null_mut() };
+        return OK;
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -760,12 +1034,106 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if DLSS.get().is_some() && HOST.get().is_none() {
+        return OK;
+    }
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if DLSS.get().is_some() && HOST.get().is_none() {
+        if desc.is_null() {
+            return PARAMETER;
+        }
+        // SAFETY: the title passes a query description header.
+        let kind = unsafe { (*desc).kind };
+        match kind {
+            GET_RENDER_RESOLUTION => {
+                // SAFETY: matches `ffxQueryDescUpscaleGetRenderResolutionFromQualityMode`.
+                let q = unsafe { *desc.cast::<GetRenderResolution>() };
+                let (rw, rh) = dlss_render_resolution(q.display_width, q.display_height, q.quality_mode);
+                if !q.out_render_width.is_null() {
+                    unsafe { *q.out_render_width = rw };
+                }
+                if !q.out_render_height.is_null() {
+                    unsafe { *q.out_render_height = rh };
+                }
+                return OK;
+            }
+            GET_JITTER_PHASE_COUNT => {
+                // SAFETY: matches `ffxQueryDescUpscaleGetJitterPhaseCount`.
+                let q = unsafe { *desc.cast::<GetJitterPhaseCount>() };
+                let ratio = if q.render_width > 0 {
+                    q.display_width as f32 / q.render_width as f32
+                } else {
+                    1.0
+                };
+                let phases = (8.0 * ratio * ratio).ceil().max(8.0) as i32;
+                if !q.out_phase_count.is_null() {
+                    unsafe { *q.out_phase_count = phases };
+                }
+                return OK;
+            }
+            GET_JITTER_OFFSET => {
+                // SAFETY: matches `ffxQueryDescUpscaleGetJitterOffset`.
+                let q = unsafe { *desc.cast::<GetJitterOffset>() };
+                let count = q.phase_count.max(1);
+                let phase = q.index.rem_euclid(count) + 1;
+                if !q.out_x.is_null() {
+                    unsafe { *q.out_x = halton(phase, 2) - 0.5 };
+                }
+                if !q.out_y.is_null() {
+                    unsafe { *q.out_y = halton(phase, 3) - 0.5 };
+                }
+                return OK;
+            }
+            MEMORY_USAGE_WITH_DEVICE => {
+                // SAFETY: matches `ffxQueryDescUpscaleGetGPUMemoryUsageV2`.
+                let q = unsafe { *desc.cast::<MemoryUsageWithDevice>() };
+                if !q.usage.is_null() {
+                    let vram = victory_gpu::dlss::dlss_estimated_vram_bytes();
+                    unsafe { *q.usage.cast::<[u64; 2]>() = [vram, 0] };
+                }
+                return OK;
+            }
+            GET_GPU_MEMORY_USAGE => {
+                // SAFETY: matches `ffxQueryDescUpscaleGetGPUMemoryUsage`.
+                let q = unsafe { *desc.cast::<GpuMemoryUsageQuery>() };
+                if !q.usage.is_null() {
+                    let vram = victory_gpu::dlss::dlss_estimated_vram_bytes();
+                    unsafe { *q.usage = [vram, 0] };
+                }
+                return OK;
+            }
+            GET_VERSIONS => {
+                // SAFETY: matches `ffxQueryDescGetVersions`.
+                let q = unsafe { *desc.cast::<GetVersions>() };
+                if !q.count.is_null() {
+                    let cap = unsafe { *q.count };
+                    unsafe { *q.count = 1 };
+                    if cap >= 1 {
+                        if !q.ids.is_null() {
+                            unsafe { *q.ids = 1 };
+                        }
+                        if !q.names.is_null() {
+                            unsafe { *q.names = c"DLSS".as_ptr() };
+                        }
+                    }
+                }
+                return OK;
+            }
+            GET_PROVIDER_VERSION => {
+                // SAFETY: matches `ffxQueryGetProviderVersion`.
+                let q = unsafe { &mut *desc.cast::<ProviderVersion>() };
+                q.id = 1;
+                q.name = c"DLSS".as_ptr();
+                return OK;
+            }
+            _ => return OK,
+        }
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -798,6 +1166,11 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(dlss) = DLSS.get()
+        && HOST.get().is_none()
+    {
+        return dispatch_dlss(dlss, context, desc);
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -890,6 +1263,192 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     })
 }
 
+fn dispatch_dlss(
+    dlss: &DlssProvider,
+    context: *mut *mut c_void,
+    desc: *mut Header,
+) -> u32 {
+    if desc.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: the title passes a description.
+    let kind = unsafe { (*desc).kind };
+    if kind != DISPATCH_UPSCALE {
+        once!(
+            warn,
+            kind = format_args!("{kind:#x}"),
+            "NVIDIA DLSS: only upscaling runs on the host; a dispatch was refused"
+        );
+        return UNKNOWN_TYPE;
+    }
+    // SAFETY: an upscaling, by its type.
+    let dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
+    if context.is_null() {
+        once!(warn, "NVIDIA DLSS dispatch arrived without a context");
+        return PARAMETER;
+    }
+    if let Some(index) = [0, 1, 2, 6]
+        .into_iter()
+        .find(|&i| dispatch.resources[i].resource.is_null())
+    {
+        once!(warn, index, "NVIDIA DLSS dispatch is missing a required texture");
+        return PARAMETER;
+    }
+    // SAFETY: the title passes the opaque context handle written by `ffxCreateContext`.
+    let handle = unsafe { *context } as usize;
+    let ctx = DLSS_CONTEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .cloned();
+    let Some(ctx) = ctx else {
+        once!(warn, "NVIDIA DLSS dispatch referenced an unregistered context");
+        return PARAMETER;
+    };
+    let live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
+    if !*live {
+        return PARAMETER;
+    }
+    let Some(output_size) = dispatch_output(
+        dispatch.render_size,
+        dispatch.upscale_size,
+        ctx.max_render,
+        ctx.max_output,
+    ) else {
+        once!(
+            warn,
+            render = ?dispatch.render_size,
+            output = ?dispatch.upscale_size,
+            max_render = ?ctx.max_render,
+            max_output = ?ctx.max_output,
+            "NVIDIA DLSS rejected dispatch dimensions outside the context's allocations"
+        );
+        return PARAMETER;
+    };
+    let list = dispatch.list.cast::<Object>().cast_const();
+    victory_gpu::external::record(list, |list| {
+        record_dlss_dispatch(list, dlss, &ctx, &dispatch, output_size)
+    })
+    .unwrap_or_else(|| {
+        once!(warn, "NVIDIA DLSS could not record to the title command list");
+        PARAMETER
+    })
+}
+
+fn record_dlss_dispatch(
+    list: &victory_gpu::external::Recording<'_>,
+    dlss: &DlssProvider,
+    ctx: &DlssContext,
+    dispatch: &DispatchUpscale,
+    output_size: [u32; 2],
+) -> u32 {
+    use victory_gpu::dlss::{DlssDispatch, DlssResource};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
+
+    let output = dispatch.resources[6].resource.cast::<Object>();
+    let mut textures = Vec::with_capacity(7);
+    let mut slots = [DlssResource::EMPTY; 7];
+    let mut backing_extents = [None; 7];
+    for (index, r) in dispatch.resources.iter().enumerate() {
+        if r.resource.is_null() {
+            continue;
+        }
+        if index < 6 && list.prepare_input(r.resource.cast::<Object>()).is_none() {
+            once!(warn, index, "NVIDIA DLSS input could not be prepared on the title command list");
+            return PARAMETER;
+        }
+        let wanted = host_state(r.state);
+        let texture = wanted.and_then(|w| {
+            list.texture(r.resource.cast::<Object>(), w)
+                .filter(|&(_, state)| state == w)
+        });
+        let Some((texture, state)) = texture else {
+            once!(
+                warn,
+                index,
+                state = r.state,
+                "NVIDIA DLSS: a resource has no host texture in its state; the upscaling did not run"
+            );
+            return PARAMETER;
+        };
+        // SAFETY: `texture` is a live `ID3D12Resource`.
+        let desc = unsafe { texture.GetDesc() };
+        backing_extents[index] = Some((desc.Width, desc.Height));
+        let needed = minimum_extent(index, ctx.flags, dispatch.render_size, output_size);
+        if desc.Width < u64::from(needed[0]) || desc.Height < needed[1] {
+            once!(
+                warn,
+                index,
+                ?needed,
+                width = desc.Width,
+                height = desc.Height,
+                "NVIDIA DLSS resource cannot cover the active dispatch rectangle"
+            );
+            return PARAMETER;
+        }
+        slots[index] = DlssResource {
+            resource: texture.as_raw(),
+            state: D3D12_RESOURCE_STATES(state as i32),
+            format: desc.Format,
+            width: desc.Width as u32,
+            height: desc.Height,
+        };
+        textures.push(texture);
+    }
+
+    let s = &dispatch.settings;
+    let float = |i: usize| f32::from_bits(s[i]);
+    let enable_sharp = (s[0] & 0xff) != 0;
+    let req = DlssDispatch {
+        color_in: slots[0],
+        depth: slots[1],
+        motion: slots[2],
+        exposure: slots[3],
+        reactive: slots[4],
+        transparency: slots[5],
+        color_out: slots[6],
+        render_size: dispatch.render_size,
+        output_size,
+        jitter: dispatch.jitter,
+        motion_scale: dispatch.motion_scale,
+        pre_exposure: float(3),
+        sharpness: if enable_sharp { float(1) } else { 0.0 },
+        reset: (s[4] & 0xff) != 0,
+        near: float(5),
+        far: float(6),
+        fov: float(7),
+        ffx_flags: ctx.flags,
+        quality_mode: dlss.quality_mode,
+    };
+
+    if let Some(color_tex) = textures.first() {
+        list.rt_clean_hdr(color_tex, slots[0].state.0 as u32, dispatch.render_size);
+    }
+    if victory_gpu::dlss::evaluate_dlss(list, &req) {
+        victory_gpu::external::output_written(output);
+        ctx.first_dispatch.call_once(|| {
+            let ver = victory_gpu::dlss::dlss_version_label();
+            tracing::info!(
+                version = ver,
+                render = ?dispatch.render_size,
+                output = ?output_size,
+                ?backing_extents,
+                jitter = ?dispatch.jitter,
+                motion_vector_scale = ?dispatch.motion_scale,
+                "NVIDIA DLSS recorded the title's temporal dispatch"
+            );
+            victory_gpu::overlay::set_upscaler(format!(
+                "NVIDIA DLSS {ver} · {}×{} → {}×{}",
+                dispatch.render_size[0], dispatch.render_size[1], output_size[0], output_size[1]
+            ));
+        });
+        OK
+    } else {
+        once!(warn, "NVIDIA DLSS evaluation returned failure for title dispatch");
+        PARAMETER
+    }
+}
+
 fn record_dispatch(
     list: &victory_gpu::external::Recording<'_>,
     host: &Host,
@@ -955,14 +1514,11 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
-    if let Some(sharpen) = sharpen_override() {
-        if sharpen <= 0.0 {
-            dispatch.settings[0] = 0;
-            dispatch.settings[1] = 0.0f32.to_bits();
-        } else {
-            dispatch.settings[0] = 1;
-            dispatch.settings[1] = sharpen.clamp(0.0, 1.0).to_bits();
-        }
+    if let Some(pre) = pre_exposure() {
+        dispatch.settings[3] = pre.to_bits();
+    }
+    if let (Some(color_tex), Some(color_state)) = (textures.first(), host_state(dispatch.resources[0].state)) {
+        list.rt_clean_hdr(color_tex, color_state, dispatch.render_size);
     }
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
@@ -974,8 +1530,8 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(provider = host.provider_name, render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
-                sharpen = (dispatch.settings[0] & 0xff) != 0,
-                sharpness = f32::from_bits(dispatch.settings[1]),
+                pre_exposure = f32::from_bits(dispatch.settings[3]),
+                flags = format_args!("{:#x}", ctx.creation.description.flags),
                 "FidelityFX recorded the title's temporal dispatch");
             victory_gpu::overlay::set_upscaler(format!(
                 "AMD FSR {} (PC FidelityFX) · {}×{} → {}×{}",
@@ -995,18 +1551,6 @@ fn record_dispatch(
         );
     }
     code
-}
-
-fn sharpen_override() -> Option<f32> {
-    static OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        let raw = std::env::var("VICTORY_FSR_SHARPEN").ok()?;
-        let s = raw.trim().to_ascii_lowercase();
-        if s == "off" || s == "false" || s == "0" {
-            return Some(0.0);
-        }
-        s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
-    })
 }
 
 /// What frame generation's prepare pass takes from an upscaling whose
@@ -1214,6 +1758,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dlss_render_resolution_and_halton_jitter_match_profiles() {
+        assert_eq!(dlss_render_resolution(3840, 2160, 0), (3840, 2160));
+        assert_eq!(dlss_render_resolution(3840, 2160, 1), (2560, 1440));
+        assert_eq!(dlss_render_resolution(3840, 2160, 2), (2258, 1270));
+        assert_eq!(dlss_render_resolution(3840, 2160, 3), (1920, 1080));
+        assert!((halton(1, 2) - 0.5).abs() < 1e-6);
+        assert!((halton(2, 2) - 0.25).abs() < 1e-6);
+        assert!((halton(1, 3) - (1.0 / 3.0)).abs() < 1e-6);
+    }
+
     /// Frame generation gets the upscaling's depth, motion vectors, frame
     /// time, reset and camera, read from the right places of the dispatch.
     #[test]
@@ -1279,5 +1834,33 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    /// The exposure switches: `VICTORY_FSR_AUTO_EXPOSURE=0` clears only the
+    /// own-exposure flag, and a pre-exposure above 0 replaces the title's;
+    /// everything else is ignored, said why.
+    #[test]
+    fn the_exposure_switches_parse_and_clear_the_right_flag() {
+        // The title's 0x29 keeps HDR and inverted depth when own exposure goes.
+        assert_eq!(AUTO_EXPOSURE, 0x20);
+        assert_eq!(0x29 & !AUTO_EXPOSURE, 0x9);
+        assert_eq!(auto_exposure_off(None), Some(false));
+        for set in ["", " ", "1", " 1 "] {
+            assert_eq!(auto_exposure_off(Some(set)), Some(false), "{set:?}");
+        }
+        for set in ["0", " 0 "] {
+            assert_eq!(auto_exposure_off(Some(set)), Some(true), "{set:?}");
+        }
+        for set in ["2", "off", "false", "no", "ON"] {
+            assert_eq!(auto_exposure_off(Some(set)), None, "{set:?}");
+        }
+        assert_eq!(pre_exposure_value(None), None);
+        assert_eq!(pre_exposure_value(Some("")), None);
+        assert_eq!(pre_exposure_value(Some("0.25")), Some(0.25));
+        assert_eq!(pre_exposure_value(Some(" 2 ")), Some(2.0));
+        assert_eq!(pre_exposure_value(Some("1")), Some(1.0));
+        for set in ["0", "0.0", "-1", "nan", "inf", "abc"] {
+            assert_eq!(pre_exposure_value(Some(set)), None, "{set:?}");
+        }
     }
 }

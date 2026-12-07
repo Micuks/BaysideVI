@@ -269,6 +269,17 @@ pub fn run(
         if let Some(name) = host.adapter_name() {
             println!("pipeline adapter: {name}");
         }
+        victory_shader::emit::set_host_nvidia(host.is_nvidia());
+        victory_shader::emit::set_host_native_fp16(host.native_fp16_supported());
+        if victory_shader::emit::hw_bvh_switch()
+            && let Some(guard) = host::enable_amd_bvh(&host.device)
+        {
+            victory_shader::emit::set_host_hw_bvh(guard.opcode);
+            println!(
+                "AMD hardware BVH4 active (opcode {:#04x}, support {:#04x})",
+                guard.opcode, guard.support_code
+            );
+        }
         host.translation_caps()
     } else {
         None
@@ -333,6 +344,11 @@ pub fn run(
                                 .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
                         };
+                        let _worker_amd_ext = checks.host.as_ref().and_then(|(h, _)| {
+                            victory_shader::emit::host_hw_bvh_active()
+                                .then(|| host::enable_amd_bvh(&h.device))
+                                .flatten()
+                        });
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
                         }
@@ -439,7 +455,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
         let mut total = 0usize;
         for root in &paths {
             for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-                if entry.file_type().is_file() && entry.metadata().map_or(false, |m| m.len() <= MAX_FILE) {
+                if entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE) {
                     total += 1;
                 }
             }
@@ -715,7 +731,21 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit_with_retries(container, &p, &program, &s, &i, &r) {
+                    let first = emit::emit_with_retries(container, &p, &program, &s, &i, &r);
+                    let emitted = match first {
+                        // (killed lanes leaving at the kill, as `emit::translate` tries next)
+                        Err(ShaderError::Unsupported {
+                            what: "a constant lane mask",
+                            ..
+                        }) => {
+                            structure::without_live_quads(|| structure::structure(&program))
+                                .and_then(|s| {
+                                    emit::emit_with_retries(container, &p, &program, &s, &i, &r)
+                                })
+                        }
+                        other => other,
+                    };
+                    match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;

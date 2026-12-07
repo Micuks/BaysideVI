@@ -70,9 +70,8 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
 /// and every submission runs when it is made (as before).
 #[cfg(windows)]
-fn waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
+const fn waits() -> bool {
+    true
 }
 
 /// Whether a submission is held list by list: the lists before the first
@@ -89,9 +88,8 @@ fn waits() -> bool {
 /// On by default; `VICTORY_SPLIT_WAITS=0` holds whole submissions, as
 /// before.
 #[cfg(windows)]
-fn split() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").is_none_or(|v| v != "0"))
+const fn split() -> bool {
+    true
 }
 
 /// Whether a list is cut into host lists at its waits for memory values
@@ -108,9 +106,8 @@ fn split() -> bool {
 /// On by default where waits are honoured list by list;
 /// `VICTORY_CUT_WAITS=0` holds whole lists, as before.
 #[cfg(windows)]
-pub(crate) fn cuts() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
+pub(crate) const fn cuts() -> bool {
+    true
 }
 
 /// Whether a present runs what queues still hold (on by default: a wait
@@ -137,7 +134,7 @@ fn submit_cut(this: This, lists: &[This]) {
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
-            .position(|&l| crate::list::waits_between_parts(l))
+            .position(|&l| crate::list::cut_list(l))
             .unwrap_or(lists.len())
     } else {
         0
@@ -161,10 +158,14 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
+        crate::host::title_queue_kind(queue(this).kind);
         let (taken, order) = crate::list::detach(&lists[..first]);
         host.execute_late(taken, order);
     } else if first > 0 {
-        let now = crate::list::host_runs(&lists[..first]);
+        let now: Vec<_> = lists[..first]
+            .iter()
+            .filter_map(|&l| crate::list::host_list(l))
+            .collect();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -236,7 +237,10 @@ fn submit_split(this: This, lists: &[This]) {
         )
     });
     if cut > 0 {
-        let now = crate::list::host_runs(&lists[..cut]);
+        let now: Vec<_> = lists[..cut]
+            .iter()
+            .filter_map(|&l| crate::list::host_list(l))
+            .collect();
         host.execute(&now);
     }
     if cut < lists.len() {
@@ -377,6 +381,9 @@ pub(crate) fn release_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
+                            // SAFETY: live queue on `WAITING`.
+                            let kind = unsafe { (*(q as *const Queue)).kind };
+                            crate::host::title_queue_kind(kind);
                             host.execute_late(lists, order);
                         } else {
                             let ran = {
@@ -384,7 +391,7 @@ pub(crate) fn release_held(all: bool) {
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
-                                        host.execute_deferring_uav_drain(&runs);
+                                        host.execute(&runs);
                                         true
                                     }
                                     None => false,
@@ -424,8 +431,6 @@ pub(crate) fn release_held(all: bool) {
             break;
         }
     }
-    drop(_one);
-    crate::host::drain_uavs_if_unscheduled();
 }
 
 /// Before a submission of ours that is waited for, or a wait for flights by
@@ -471,27 +476,22 @@ pub(crate) fn behind_line(frames: f64) {
     }
 }
 
+/// Per-frame `(idle_ms, thin_ms)` wait breakdown for the 5-second FPS log line.
+#[cfg(windows)]
+pub(crate) fn behind_stood_ms(frames: f64, reset: bool) -> (f64, f64) {
+    if behind::on() {
+        behind::stood_ms(frames, reset)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 /// Whether a queue may pass `wait`: memory holds the value, or, with
 /// submissions sent to the card without a wait (`crate::host::late`), it
 /// will once those in the air have run.
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
     wait.met() || (crate::host::late() && crate::host::late_met(wait))
-}
-
-/// Non-blocking counterpart to [`value_met`]: returns `None` when in-flight
-/// GPU work may write the waited address in an untracked way and settling
-/// would be required to know.
-#[cfg(windows)]
-fn value_met_now(wait: &crate::list::ValueWait) -> Option<bool> {
-    if wait.met() {
-        return Some(true);
-    }
-    if crate::host::late() {
-        crate::host::late_met_known(wait)
-    } else {
-        Some(false)
-    }
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -637,7 +637,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        let host_lists = crate::list::host_runs(lists);
+        let host_lists: Vec<_> = lists
+            .iter()
+            .filter_map(|&l| crate::list::host_list(l))
+            .collect();
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
@@ -1441,63 +1444,6 @@ mod tests {
         } else {
             0x70
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn placed_copy_parts_run_with_copy_flags_off() {
-        const TEST: &str = "queue::tests::placed_copy_parts_run_with_copy_flags_off";
-        const CHILD: &str = "VICTORY_TEST_PLACED_COPY_FLAGS_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST])
-                .env(CHILD, "1")
-                .env("VICTORY_BVH_SIZE_COPY", "0")
-                .env("VICTORY_CUT_WAITS", "0")
-                .env("VICTORY_QUEUE_WAIT", "1")
-                .env("VICTORY_COPIES_IN_PLACE", "1")
-                .env("VICTORY_INPLACE", "0")
-                .env("VICTORY_CARD_BUFFERS", "0")
-                .env("VICTORY_ASYNC_SUBMIT", "0")
-                .env("VICTORY_THIN", "0")
-                .env("VICTORY_LATE_WAIT", "0")
-                .output().unwrap();
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
-            return;
-        }
-        let _one = crate::watch::one_test_at_a_time();
-        let Some(host) = crate::host::host() else { return };
-        assert!(!cuts());
-        let null = std::ptr::null();
-        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
-        let mut q = null;
-        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
-        let mut fence = null;
-        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
-        for held in [false, true] {
-            let (mut source, mut dest, mut tail) = (0u64, 0u64, 0u64);
-            let src = &raw mut source as u64;
-            let dst = &raw mut dest as u64;
-            crate::shadow::register(0x2503, src, 8, false);
-            crate::shadow::register(0x2504, dst, 8, false);
-            let source_copy = crate::shadow::find(src, 8).unwrap();
-            let _dest_copy = crate::shadow::find(dst, 8).unwrap();
-            let recording = crate::list::record_placed_copy_test(host, &source_copy, dst as usize, (&raw mut tail).cast());
-            if held {
-                assert_eq!(wait(q, fence, 1), S_OK);
-            }
-            execute(q, 1, &recording);
-            if held {
-                assert_eq!((source, dest, tail), (0, 0, 0));
-                assert_eq!(crate::fence::signal(fence, 1), S_OK);
-            }
-            assert_eq!((source, dest, tail), (2, 2, 3), "fence-held: {held}");
-            slot::<extern "system" fn(This) -> u32>(recording, 0x10)(recording);
-            crate::shadow::unregister(0x2503, src);
-            crate::shadow::unregister(0x2504, dst);
-        }
-        slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
-        release(q);
     }
 
     #[test]

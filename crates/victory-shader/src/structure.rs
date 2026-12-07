@@ -13,8 +13,10 @@
 //!
 //! The control-flow graph keeps its shape and must be reducible (DXIL's
 //! only requirement). Helper lanes of a pixel shader count as live: on PC
-//! their side effects are dropped too, and what they compute is only read
-//! through derivatives.
+//! their side effects are dropped too, and what they compute is read through
+//! derivatives and quad operations. A lane a pixel program kills goes on as
+//! such a helper while its quad lives (`s_wqm` of the live mask): the branch
+//! that leaves when no lane is live is not its own bit's to take.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -38,7 +40,8 @@ pub enum Atom {
     /// The lane's bit of the compare or carry result in this VALU-written
     /// value, before EXEC masking.
     Lane(Value),
-    /// An SCC value, the same in every lane.
+    /// An SCC value represented as a scalar. Convergence analysis tracks
+    /// whether divergent control can give it different values.
     Uniform(Value),
     /// A lane mask joined at a block entry, by its low dword's phi.
     Phi(Value),
@@ -395,8 +398,7 @@ impl Bools {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneExit {
     Jump(usize),
-    /// To `taken` in lanes where `when` holds. A condition over
-    /// [`Atom::Uniform`]s only is a uniform branch.
+    /// To `taken` in lanes where `when` holds.
     Branch {
         when: Bool,
         taken: usize,
@@ -420,6 +422,8 @@ pub struct Structured {
     /// Per block: what holds in every lane that enters it (over forward
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
+    /// Blocks where path facts specialize an EXEC guard, branch, or mask join.
+    pub(crate) path_specialized: Vec<bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
@@ -453,6 +457,22 @@ impl Structured {
         }
         .copied()
     }
+}
+
+thread_local! {
+    /// Killed lanes of a live quad go on ([`without_live_quads`]).
+    static LIVE_QUADS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// `f` with a pixel program's killed lanes leaving where the wave's other lanes go on in
+/// whole-quad mode (each lane takes the branch "no lane is live" on its own bit), as before
+/// they went on: for a program that goes on to a lane test the lowering cannot make (a
+/// constant lane mask) and translated that way.
+pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
+    let was = LIVE_QUADS.replace(false);
+    let r = f();
+    LIVE_QUADS.set(was);
+    r
 }
 
 /// Builds the per-lane form of `program`.
@@ -537,6 +557,8 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// Mask values an `s_wqm` reads: a pixel program's live lanes, whose quads go on.
+    quad_sources: HashSet<Value>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -581,6 +603,7 @@ impl<'a> Lanes<'a> {
         check_reducible(p, &order, &index)?;
         let mut incoming = vec![Vec::new(); blocks.len()];
         let (mut defs, mut phis) = (Map::default(), Map::default());
+        let mut quad_sources = HashSet::new();
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
@@ -591,6 +614,14 @@ impl<'a> Lanes<'a> {
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
                     defs.insert(v, (b, i));
+                }
+                if inst.name().starts_with("s_wqm_b") {
+                    quad_sources.extend(
+                        inst.reads
+                            .iter()
+                            .filter(|r| matches!(r.0, Reg::S(_)))
+                            .map(|r| r.1),
+                    );
                 }
             }
         }
@@ -617,6 +648,7 @@ impl<'a> Lanes<'a> {
             wide: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            quad_sources,
         })
     }
 
@@ -770,6 +802,10 @@ impl<'a> Lanes<'a> {
         execs: &[Vec<Option<Bool>>],
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
+        let mut path_specialized = vec![false; self.p.blocks.len()];
+        for join in &self.joins {
+            path_specialized[join.block] = true;
+        }
         let phi_joins = std::mem::take(&mut self.phi_joins);
         let mut phi_masks = HashMap::with_capacity(phi_joins.len());
         for pj in phi_joins {
@@ -781,7 +817,9 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[pj.block][n];
                     let e = self.edge(cond[q], q, taken);
                     let m = self.mask(a).0;
-                    self.b.given(m, e)
+                    let given = self.b.given(m, e);
+                    path_specialized[pj.block] |= given != m;
+                    given
                 })
                 .collect();
             phi_masks.insert(pj.id, incoming);
@@ -811,6 +849,7 @@ impl<'a> Lanes<'a> {
                                 return guard;
                             }
                             let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
+                            path_specialized[n] |= guard.unwrap_or(Bool::TRUE) != e;
                             last_guard = Some((e, guard));
                             guard
                         }
@@ -825,11 +864,16 @@ impl<'a> Lanes<'a> {
                 Exit::Jump(t) => LaneExit::Jump(t),
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
-                Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
-                    taken,
-                    not_taken,
-                },
+                Exit::Branch { taken, not_taken } => {
+                    let raw = self.when[n].unwrap_or(Bool::FALSE);
+                    let when = b.given(raw, cond[n]);
+                    path_specialized[n] |= when != raw;
+                    LaneExit::Branch {
+                        when,
+                        taken,
+                        not_taken,
+                    }
+                }
             })
             .collect();
         if self.b.overflow {
@@ -872,6 +916,7 @@ impl<'a> Lanes<'a> {
             exits,
             guards,
             reach: cond.to_vec(),
+            path_specialized,
         })
     }
 
@@ -1219,7 +1264,19 @@ impl<'a> Lanes<'a> {
                             self.active.insert(k.0);
                         }
                     }
-                    if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
+                    if let (Some(scc), Some(mut m)) = (inst.write(Reg::Scc), r.scc) {
+                        // A pixel program's live lanes (`s_andn2` of the killed ones), which
+                        // `s_wqm` widens again: a lane whose own bit is clear goes on with its
+                        // quad (a helper that computes what the quad reads, not only
+                        // derivatives), so "no lane is set" is not its own bit's answer.
+                        if let Some((k, _)) = r.dst
+                            && self.quad_sources.contains(&k.0)
+                            && LIVE_QUADS.get()
+                        {
+                            let born = self.born(k.0);
+                            let q = self.b.atom(Atom::Quad(k.0), born);
+                            m = self.b.or(m, q);
+                        }
                         self.scc_lane.insert(scc, m);
                     }
                 }
@@ -1683,6 +1740,44 @@ mod tests {
             .expect("the select");
         let mask = select.write(Reg::S(3)).unwrap();
         assert_eq!(s.masks.get(&mask), Some(&Bool::FALSE));
+    }
+
+    #[test]
+    fn killed_lanes_of_a_live_quad_go_on() {
+        // A pixel program's kill: the live mask loses the killed lanes, the wave leaves
+        // when none is left, else its quads go on in whole-quad mode (the killed lanes as
+        // helpers, whose values quad reads take). Without `s_wqm` a killed lane leaves.
+        for wqm in [true, false] {
+            // s_wqm_b32 s1, s76, or s_mov_b32 s1, s76
+            let widen = if wqm { 0xBE81_094C } else { 0xBE81_034C };
+            let p = build(
+                &[
+                    0xBECC_037E, // s_mov_b32 s76, exec_lo
+                    0x7C28_10F2, // v_cmpx_gt_f32 exec_lo, 1.0, v8
+                    0x8A4C_7E4C, // s_andn2_b32 s76, s76, exec_lo
+                    0xBF84_0003, // s_cbranch_scc0 -> 28
+                    widen,
+                    0xBEFE_0301, // s_mov_b32 exec_lo, s1
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    S_ENDPGM,    // 28
+                ],
+                false,
+            );
+            let s = structure(&p).unwrap();
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!()
+            };
+            let support = s.bools.support(when);
+            let quad = support.iter().any(|a| matches!(a, Atom::Quad(_)));
+            assert_eq!(quad, wqm, "s_wqm {wqm}");
+            // The second try of a program that does not translate so: the lane's own bit.
+            let s = without_live_quads(|| structure(&p)).unwrap();
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!()
+            };
+            let support = s.bools.support(when);
+            assert!(!support.iter().any(|a| matches!(a, Atom::Quad(_))));
+        }
     }
 
     #[test]

@@ -11,6 +11,8 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+#[cfg(windows)]
+mod exit_game;
 mod host;
 mod image_watch;
 #[cfg(windows)]
@@ -25,10 +27,46 @@ pub use title_pump::asked as title_pump_asked;
 mod title_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod title_cheats;
+pub mod bench;
+pub mod profiles;
 /// What the title's settings update calls first when the overlay's menu may
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]
 pub use title_settings::update_hook as title_settings_update_hook;
+
+/// Installs the live Vignette and Depth of Field PostFX hooks on the title
+/// image and wires them to the overlay's live switches (`VICTORY_VIGNETTE`,
+/// `VICTORY_DOF`, persisted in `overlay.txt`), and leaves the title's aim and
+/// speed vignette out when `VICTORY_AIM_VIGNETTE=0` asks (no live switch: the
+/// code is patched once, before it runs).
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn install_postfx(base: usize, size: usize) {
+    let (vignette, dof) = victory_gpu::overlay::feed::set_postfx_callback(|v, d| {
+        victory_loader::postfx::set_vignette(v);
+        victory_loader::postfx::set_dof(d);
+    });
+    // SAFETY: forwarded from caller.
+    unsafe { victory_loader::postfx::apply_asked(base, size, vignette, dof) };
+    // SAFETY: forwarded from caller.
+    unsafe { victory_loader::postfx::apply_aim_vignette_asked(base, size) };
+}
+
+/// Makes the pause menu's **Exit Game** item end the title as its window's
+/// close button does, rather than the scripts loading the last save
+/// (`victory_loader::graphics_menu` shows the item; build 1.0.2.1;
+/// `VICTORY_EXIT_GAME=0` leaves it to the title). Ported from
+/// gamingwithhomie/larp #613 (GPL-3.0-or-later).
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn install_exit_game(base: usize, size: usize) {
+    // SAFETY: forwarded from caller.
+    unsafe { exit_game::install(base, size) };
+}
 
 /// What the title's task-queue function calls first
 /// (`victory_loader::queue_hook`): the Cheats tab's call-in on threads with
@@ -36,10 +74,38 @@ pub use title_settings::update_hook as title_settings_update_hook;
 #[cfg(windows)]
 pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
     #[cfg(target_arch = "x86_64")]
-    title_cheats::queue_point(phase, closure);
+    {
+        title_cheats::queue_point(phase, closure);
+        bench::queue_point();
+    }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (phase, closure);
 }
+
+/// What the title's per-frame camera viewport builder calls first
+/// (`victory_loader::camera_hook`): live FOV override and Free-Cam. Must not unwind.
+#[cfg(windows)]
+pub extern "system" fn title_camera_hook(cam_frame: *mut u8, cam_mgr: usize, viewport: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        title_cheats::camera_point(cam_frame, cam_mgr, viewport);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (cam_frame, cam_mgr, viewport);
+}
+
+/// Publishes the live camera hook install status to the overlay feed after
+/// `victory_loader::camera_hook::apply_asked` runs.
+#[cfg(windows)]
+pub fn sync_camera_hook_state() {
+    #[cfg(target_arch = "x86_64")]
+    title_cheats::sync_camera_hook_state();
+}
+/// Native 1:1 mouse camera (`VICTORY_MOUSE_CAMERA=direct|native|1`, with
+/// `VICTORY_KBM_GTA=1`; off by default): the title's look function adds raw
+/// mouse motion to its camera deltas instead of the stand-in right stick.
+#[cfg(windows)]
+pub use modules::gameinput::mousehook;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
@@ -49,6 +115,11 @@ pub mod bvh_probe;
 pub mod modules;
 mod registry;
 pub mod runtime;
+/// Keyboard driving and the free vehicle camera
+/// (`VICTORY_KEYBOARD_DRIVING`, `VICTORY_VEHICLE_AUTO_CENTER`; both off by
+/// default). The hook install is Windows-only; the seat and pad decisions are
+/// portable and tested without the title.
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -61,6 +132,11 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+/// Surgical recompilation memory classification & periodic telemetry bridge.
+#[cfg(windows)]
+pub use victory_gpu::recomp_mem;
+/// Event-driven UMA final ranges (streamed chunks and WC-heap write windows).
+pub use victory_gpu::finals;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

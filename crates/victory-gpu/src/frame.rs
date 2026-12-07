@@ -254,8 +254,6 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-        #[cfg(windows)]
-        crate::antilag2::update();
         pace::begun();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
@@ -334,6 +332,7 @@ mod pace {
         }
         if now - s.since >= Duration::from_secs(5) && s.n > 0 {
             tracing::info!(
+                target: victory_core::logging::STATS_TARGET,
                 frames = s.n,
                 mean_ms = format_args!("{:.2}", s.sum_ms / f64::from(s.n)),
                 max_ms = format_args!("{:.1}", s.max_ms),
