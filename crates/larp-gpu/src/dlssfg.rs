@@ -1664,7 +1664,9 @@ fn queue_shown(
         }
     }
     let failed = &FAILED[generator.index()];
-    let picture = (size[0], size[1], format.0);
+    let fsr_proxy = generator == Generator::Fsr && crate::fsrfg::proxy();
+    let fg_size = if fsr_proxy { window } else { size };
+    let picture = (fg_size[0], fg_size[1], format.0);
     let wanted = Made {
         generator,
         picture,
@@ -1769,7 +1771,7 @@ fn queue_shown(
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
                             output: &pictures.generated[0],
-                            size,
+                            size: fg_size,
                             format,
                             render: inputs.render,
                             jitter: inputs.jitter,
