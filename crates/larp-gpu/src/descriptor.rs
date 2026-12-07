@@ -915,8 +915,7 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let (words, fresh) = self.entry_made(view);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -946,28 +945,25 @@ impl Views {
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
-            None => {
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
-                };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
-                }
-                self.index.insert(view, i);
+    fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
+        if let Some(&i) = self.index.get(&view) {
+            return ([i, self.list[i as usize].1], false);
+        }
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.list[i as usize].0 = view.clone();
                 i
             }
+            None => {
+                self.list.push((view.clone(), 1));
+                self.list.len() as u32 - 1
+            }
         };
-        [i, self.list[i as usize].1]
+        for r in view.resources().into_iter().filter(|&r| r != 0) {
+            self.by_resource.entry(r).or_default().push(i);
+        }
+        self.index.insert(view, i);
+        ([i, self.list[i as usize].1], true)
     }
 }
 

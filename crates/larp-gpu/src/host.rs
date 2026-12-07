@@ -2184,7 +2184,7 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 64;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -6625,7 +6625,7 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -6800,7 +6800,7 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -6827,12 +6827,12 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
+            if let Some((queued, arena_buffers, buffer)) = &heap {
                 for q in queued {
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
                         to: buffer,
-                        from: &q.buffer,
+                        from: q.source(arena_buffers),
                         offset: q.offset,
                         at: q.at,
                         len: q.len,
@@ -6857,11 +6857,11 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            if let Some((queued, _, _)) = heap {
                 for q in queued {
-                    if q.arena.is_none() {
+                    if let Some(buffer) = q.own_buffer {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(buffer);
                     }
                 }
             }

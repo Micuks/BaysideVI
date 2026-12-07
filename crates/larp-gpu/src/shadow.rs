@@ -3386,14 +3386,12 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and
-/// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
-/// heap's.
+/// `end <= self.end` finds the same buffer. An uploaded copy answers only
+/// while its object is still in the class.
 ///
-/// The answer holds the copy (`copy`, counted on this thread alone): an ask
-/// it answers takes a count of the thread's and writes nothing another
-/// thread reads ([`Found`]). A copy the table has let go stays with the
-/// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
-/// copies, with a thread that asks no more.
+/// A thread keeps the fed heap's copy for its lock-free lookup ([`Found`]).
+/// Other copies are weak here so the table can release them even when
+/// the thread stops looking up addresses.
 ///
 /// Why the span answers alike ([`holding_span`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
@@ -3406,7 +3404,18 @@ struct Kept {
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: KeptCopy,
+}
+
+enum KeptCopy {
+    Fed(std::rc::Rc<Arc<Shadow>>),
+    Reclaimable(std::sync::Weak<Shadow>),
+}
+
+impl Kept {
+    fn covers(&self, address: u64, end: u64) -> bool {
+        self.from <= address && address < self.until && end <= self.end
+    }
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3442,11 +3451,32 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 32;
+
+struct KeptCache {
+    opened: u64,
+    last: usize,
+    next: usize,
+    entries: Vec<Kept>,
+}
+
+impl KeptCache {
+    const fn new() -> Self {
+        Self { opened: 0, last: 0, next: 0, entries: Vec::new() }
+    }
+
+    fn reset_if_changed(&mut self, opened: u64) {
+        if self.opened != opened {
+            self.entries.clear();
+            self.opened = opened;
+            self.next = 0;
+            self.last = 0;
+        }
+    }
+}
 
 thread_local! {
-    /// The thread's kept answers and the place of the next one.
-    static KEPT_ANSWERS: std::cell::RefCell<(Vec<Kept>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    static KEPT_ANSWERS: std::cell::RefCell<KeptCache> = const { std::cell::RefCell::new(KeptCache::new()) };
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
@@ -3474,14 +3504,29 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
-/// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
-fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
+/// The calling thread's cached copy for `[address, end)`, if still current.
+fn kept(address: u64, end: u64) -> Option<Found> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+    KEPT_ANSWERS.with_borrow_mut(|cache| {
+        if cache.opened != opened || cache.entries.is_empty() {
+            return None;
+        }
+        let answer = match cache.entries.get(cache.last) {
+            Some(k) if k.covers(address, end) => k,
+            _ => {
+                let (idx, answer) = cache.entries.iter().enumerate().find(|(_, k)| k.covers(address, end))?;
+                cache.last = idx;
+                answer
+            }
+        };
+        let copy = match &answer.copy {
+            KeptCopy::Fed(copy) => Found::Kept(copy.clone()),
+            KeptCopy::Reclaimable(copy) => Found::Shared(copy.upgrade()?),
+        };
+        if copy.uploaded.as_ref().is_some_and(|object| !object.in_class()) {
+            return None;
+        }
+        Some(copy)
     })
 }
 
@@ -3489,14 +3534,18 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
 /// change has ended, with their copies; with none ended and no place free,
 /// in the place of the oldest.
 fn keep(answer: Kept) {
-    KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
-            kept.push(answer);
+    KEPT_ANSWERS.with_borrow_mut(|cache| {
+        cache.reset_if_changed(answer.opened);
+        let span = (answer.from, answer.until, answer.end);
+        if let Some(idx) = cache.entries.iter().position(|k| (k.from, k.until, k.end) == span) {
+            cache.last = idx;
+        } else if cache.entries.len() < KEPT {
+            cache.last = cache.entries.len();
+            cache.entries.push(answer);
         } else {
-            *next %= KEPT;
-            kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
+            cache.last = cache.next;
+            cache.entries[cache.next] = answer;
+            cache.next = (cache.next + 1) % KEPT;
         }
     });
 }
@@ -4007,21 +4056,21 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    // The same copy when the table is as the thread last read it.
+    if let Some(copy) = kept(address, end) {
+        if copy.uploaded.is_none() {
+            note_small(&copy);
+        }
         #[cfg(feature = "diagnostics")]
-        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        return Some(Found::Kept(copy));
+        if copy.fed {
+            KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        return Some(copy);
     }
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
+    KEPT_ANSWERS.with_borrow_mut(|cache| cache.reset_if_changed(opened));
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -4173,7 +4222,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     }
     let Some(end) = base.checked_add(width) else { return width };
     // (A kept answer: a registered buffer holds it.)
-    if kept(base, end, |_| ()).is_some() {
+    if kept(base, end).is_some() {
         return width;
     }
     let map = buffers();
@@ -4439,30 +4488,33 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                let in_class = entry.object.as_ref().is_some_and(|object| object.in_class());
+                // Once an object leaves its class, its uploaded copy must
+                // be replaced below. Other copies can answer until the
+                // next table change or class exit.
+                if in_class || shadow.uploaded.is_none() {
+                    if !in_class {
+                        note_small(shadow);
+                    }
                     #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
+                    if shadow.fed {
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    let answer = Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,
                         until,
                         end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
-                }
-                match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
-                    // One that left its class: once its uploaded copy is
-                    // replaced (below), the mirrored copy.
-                    Some(_) if shadow.uploaded.is_some() => {}
-                    _ => {
-                        note_small(shadow);
-                        return Some(shadow.clone());
-                    }
+                        copy: if shadow.fed {
+                            KeptCopy::Fed(std::rc::Rc::new(shadow.clone()))
+                        } else {
+                            KeptCopy::Reclaimable(Arc::downgrade(shadow))
+                        },
+                    };
+                    let shadow = shadow.clone();
+                    drop(map);
+                    keep(answer);
+                    return Some(shadow);
                 }
             }
             let bytes = entry.end - key.0;
@@ -4910,6 +4962,23 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_span_excludes_addresses_where_a_shorter_buffer_can_answer() {
+        let outer = (0x1000, 1);
+        let inner = (0x1100, 2);
+        let next = (0x1300, 3);
+        let entry = |end| Entry { end, shadow: None, taken: false, upload: false, object: None };
+        let map = Buffers::from([(outer, entry(0x1400)), (inner, entry(0x1180)), (next, entry(0x1350))]);
+
+        // The long ask is held by the outer buffer. A shorter ask at the
+        // same address finds the inner buffer, so it can't use that answer.
+        assert_eq!(holding_span(&map, 0x1140, 0x1200), Some((outer, 0x1180, 0x1300)));
+        assert_eq!(holding(&map, 0x1140, 0x1180), Some(inner));
+        assert_eq!(holding(&map, 0x1180, 0x1181), Some(outer));
+        assert_eq!(holding(&map, 0x12ff, 0x1400), Some(outer));
+        assert_eq!(holding(&map, 0x1300, 0x1301), Some(next));
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.

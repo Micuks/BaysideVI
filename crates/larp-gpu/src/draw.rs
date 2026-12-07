@@ -631,6 +631,11 @@ impl Memo {
             }
             return Some(fed.clone());
         }
+        // Piece slots have their own generation and record the bind themselves.
+        if crate::pieces::holds(address, len) {
+            address.checked_add(len.max(1))?;
+            return crate::pieces::answer(address);
+        }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();

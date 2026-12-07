@@ -110,9 +110,10 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -152,7 +153,11 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    {
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        *shadows = vec![None; slots as usize];
+        SHADOWS_GEN.fetch_add(1, Ordering::Release);
+    }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -319,8 +324,15 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
-/// slots), read at every bind without the state's lock.
+/// slots). Bind threads refresh their snapshots only when a writer changes it.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// Published under the write lock, before staged views see the change.
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    // A sleeping recorder must not keep a retired streamed buffer alive.
+    static LOCAL_SHADOWS: RefCell<(u64, Vec<Option<Weak<Shadow>>>)> = const { RefCell::new((u64::MAX, Vec::new())) };
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -374,6 +386,7 @@ impl State {
                                 *e = None;
                             }
                         }
+                        SHADOWS_GEN.fetch_add(1, Ordering::Release);
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -453,6 +466,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            SHADOWS_GEN.fetch_add(1, Ordering::Release);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -928,15 +942,38 @@ pub(crate) fn released(system: usize, len: usize) {
     }
 }
 
+fn lookup_local(address: u64) -> Option<Arc<Shadow>> {
+    if !holds(address, 1) {
+        return None;
+    }
+    let slot = slot_of(address) as usize;
+    let generation = SHADOWS_GEN.load(Ordering::Acquire);
+    LOCAL_SHADOWS.with(|local| {
+        let cache = local.borrow();
+        if cache.0 == generation {
+            return cache.1.get(slot).and_then(Option::as_ref).and_then(Weak::upgrade);
+        }
+        drop(cache);
+
+        // Read the generation and its slots under the same lock.
+        let snapshot = {
+            let shadows = SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+            let current_generation = SHADOWS_GEN.load(Ordering::Acquire);
+            let slots = shadows.iter().map(|s| s.as_ref().map(Arc::downgrade)).collect::<Vec<_>>();
+            (current_generation, slots)
+        };
+        let answer = snapshot.1.get(slot).and_then(Option::as_ref).and_then(Weak::upgrade);
+        *local.borrow_mut() = snapshot;
+        answer
+    })
+}
+
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
 #[track_caller]
 pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
-    if !holds(address, 1) {
-        return None;
-    }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let shadow = lookup_local(address)?;
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
@@ -947,7 +984,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
             p.bound = true;
         }
     }
-    shadow
+    Some(shadow)
 }
 
 /// Diagnostics: an address of the arena reached the card with no piece
@@ -1480,7 +1517,7 @@ pub(crate) fn report(frames: f64) {
     let (arena, arena_askers) = ARENA_ASKERS.take(frames);
     let first: Vec<u64> = std::mem::take(&mut *FIRST_ARENA.lock().unwrap_or_else(|e| e.into_inner()));
     tracing::debug!(
-        "  pieces per frame, lookups answered from pieces {answered:.0} ({answerers}; a bind kept by a draw's memo or \
+        "  pieces per frame, lookups answered from pieces {answered:.0} ({answerers}; a bind kept by \
          a staged view asks once); arena addresses with no piece \
          answered as title memory {arena:.1} ({arena_askers}; the first blocks: {})",
         first.iter().map(|b| format!("{:#x}", b << 16)).collect::<Vec<_>>().join(", "),

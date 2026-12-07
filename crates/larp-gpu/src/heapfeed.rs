@@ -56,11 +56,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyUp};
+use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{IndexedPiece, Made, Staging, Want};
 
-/// What the title's announcement was (for the counts only).
+/// What announced a range of title memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A cache write-back of cached heap memory.
@@ -184,14 +184,20 @@ pub struct Region {
 }
 
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
+/// from arena `arena`, `crate::staging::IndexedPiece`), to offset `at` of the card
 /// buffer.
 pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) own_buffer: Option<ID3D12Resource>,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+}
+
+impl Queued {
+    pub(crate) fn source<'a>(&'a self, arena_buffers: &'a [ID3D12Resource]) -> &'a ID3D12Resource {
+        self.own_buffer.as_ref().unwrap_or_else(|| &arena_buffers[self.arena.expect("arena index")])
+    }
 }
 
 /// The card buffer and what it is of.
@@ -251,8 +257,19 @@ static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The title's transient pool is `[range.0, range.1)` of title memory: the
 /// check leaves it out ([`flipped`]).
 pub fn transient_pool(range: (usize, usize)) {
+    // With gap coalescing, publish both bounds together with respect to queueing.
+    let _feed = (coalesce_gap() != 0).then(feed);
     TRANSIENT[0].store(range.0 as u64, Ordering::Relaxed);
     TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
+}
+
+/// `LARP_HEAP_COALESCE_GAP`: the most bytes of a gap a cache write-back may
+/// upload with it. The default is zero.
+fn coalesce_gap() -> u64 {
+    static GAP: OnceLock<u64> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("LARP_HEAP_COALESCE_GAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
 }
 
 /// `LARP_HEAP_CHECK=1` (diagnostics builds): the check of what went up
@@ -325,24 +342,56 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, event: Event, made: &mut Option<Made>) -> Result<(), Want> {
+        let at = (from - start) as u64;
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
-        if let Some(model) = &mut self.model {
-            let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
-            // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-            QUEUED.store(true, Ordering::Release);
-            return Ok(());
+        let model = self.model.as_deref_mut();
+        let copy = |from, data| {
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: `data` is mapped upload memory of `to - from` bytes,
+                // apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+                return;
+            }
+            take(from, data, to - from);
+        };
+
+        if let Some(last) = self.queued.last_mut()
+            && let Some(arena_idx) = last.arena
+        {
+            let last_end = last.at + last.len;
+            let extend_from = if at == last_end {
+                Some(from)
+            } else if event == Event::WriteBack && at > last_end && at - last_end <= coalesce_gap() {
+                let gap_start = start + last_end as usize;
+                let t_start = TRANSIENT[0].load(Ordering::Relaxed) as usize;
+                let t_end = TRANSIENT[1].load(Ordering::Relaxed) as usize;
+                let overlaps_transient = t_start >= t_end || (t_start < from && gap_start < t_end);
+                let overlaps_own = self.cards_own.iter().any(|&(a, b)| a < from && b > gap_start);
+                (!overlaps_transient && !overlaps_own).then_some(gap_start)
+            } else {
+                None
+            };
+            if let Some(extend_from) = extend_from {
+                let add_len = (to - extend_from) as u64;
+                if let Some(dst) = self.staging.try_extend_last(arena_idx, last.offset + last.len, add_len) {
+                    copy(extend_from, dst);
+                    last.len += add_len;
+                    QUEUED.store(true, Ordering::Release);
+                    return Ok(());
+                }
+            }
         }
-        take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+
+        let IndexedPiece { own_buffer, offset, data, arena } = self.staging.cut_from_indexed(len, made)?;
+        copy(from, data);
+        self.queued.push(Queued { own_buffer, offset, arena, at, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -378,7 +427,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, Event::Layer, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -499,6 +548,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
+        #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -511,10 +561,18 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let overlaps_own = feed.cards_own.iter().any(|&(a, b)| a < to && b > from);
+            let whole = (from, to);
+            let pieces;
+            let ranges = if overlaps_own {
+                pieces = outside(from, to, &feed.cards_own);
+                pieces.as_slice()
+            } else {
+                std::slice::from_ref(&whole)
+            };
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+            for &(a, b) in ranges {
+                match feed.queue(start, a, b, event, &mut made) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -542,6 +600,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -1544,7 +1603,7 @@ const LIE_CLOSE: u64 = 4096;
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
+fn lie(queued: &[Queued], arena_buffers: &[ID3D12Resource]) {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
@@ -1558,7 +1617,7 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(q.offset == r.offset + r.len && q.source(arena_buffers) == r.source(arena_buffers));
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1604,24 +1663,24 @@ pub(crate) fn queued() -> bool {
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, Vec<ID3D12Resource>, ID3D12Resource)> {
+    let (queued, arena_buffers, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
+        if queued.is_empty() {
+            return None;
+        }
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, feed.staging.snapshot_arena_buffers(), heap.shadow.buffer.clone())
     };
-    if queued.is_empty() {
-        return None;
-    }
     if crate::cardzones::times() {
-        lie(&queued);
+        lie(&queued, &arena_buffers);
     }
-    Some((queued, buffer))
+    Some((queued, arena_buffers, buffer))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1629,39 +1688,25 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
-        return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    let copies: Vec<CopyUp> = queued
+    let Some((queued, arena_buffers, buffer)) = take_for_send(number) else { return };
+    let copies: Vec<CopyRef<'_>> = queued
         .iter()
-        .map(|q| CopyUp {
+        .map(|q| CopyRef {
             class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
+            to: &buffer,
+            from: q.source(&arena_buffers),
             offset: q.offset,
             at: q.at,
             len: q.len,
         })
         .collect();
-    host.copy_send(number, &copies);
+    host.copy_send_refs(number, &copies);
+    drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+        if let Some(buffer) = q.own_buffer {
+            crate::host::retire(buffer);
         }
     }
 }
