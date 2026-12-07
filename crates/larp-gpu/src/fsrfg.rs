@@ -35,16 +35,18 @@
 //! before it and shows both, paced by its own thread, as on Windows.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
+use crate::dlssfg::OVER_RING;
 use crate::ffx::{self, Header, OK, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -200,9 +202,10 @@ const _: () = {
 
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
-pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT, onto: bool) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
+        (onto && async_asked(), ASYNC_WORKLOAD_SUPPORT),
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
@@ -252,14 +255,31 @@ pub(crate) fn proxy_asked() -> bool {
     *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Use async compute with AMD's swap chain only on explicit opt-in.
+pub(crate) fn async_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_FSR_FG_ASYNC").is_some_and(|v| v == "1");
+        if enabled {
+            tracing::info!("FSR frame generation: async compute enabled by LARP_FSR_FG_ASYNC=1");
+        }
+        enabled
+    })
+}
+
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
 /// for the run: it owns the swap chain the layer presents to.
 static SWAP_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+static SWAP_CHAIN: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the layer's swap chain is AMD's: FSR frame generation is then
 /// given to it rather than generated and paced by the layer.
 pub(crate) fn proxy() -> bool {
     SWAP_CONTEXT.load(Relaxed) != 0
+}
+
+pub(crate) fn is_proxy(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) -> bool {
+    SWAP_CHAIN.load(Relaxed) == swap_chain.as_raw() as usize
 }
 
 /// Hands `swap_chain`, presenting on `queue`, to AMD's frame generation swap chain when it
@@ -326,10 +346,12 @@ pub(crate) fn wrap(
     SWAP_CONTEXT.store(handle as usize, Relaxed);
     let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
     tracing::info!(provider, "FSR frame generation: AMD's swap chain presents and paces the frames");
-    back.cast::<IDXGISwapChain3>().map_err(|_| None)
+    let chain = back.cast::<IDXGISwapChain3>().map_err(|_| None)?;
+    SWAP_CHAIN.store(chain.as_raw() as usize, Relaxed);
+    Ok(chain)
 }
 
-/// AMD's swap chain calls this from its own thread to record a frame's
+/// AMD's swap chain calls this during Present to record a frame's
 /// generation (`FfxApiFrameGenerationDispatchFunc`): passed on to the
 /// context, whose handle is the user context.
 unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_void) -> u32 {
@@ -342,21 +364,21 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
 
 /// The planes the layer draws over the title's picture (its interface),
 /// for AMD's swap chain's present callback to draw over every picture it
-/// shows: copies of the title's last ones, kept by `crate::dlssfg`.
+/// shows for the given frame.
 #[derive(Clone)]
 pub(crate) struct UiPlanes {
-    pub planes: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    pub frame: u64,
+    pub planes: Option<Arc<[(ID3D12Resource, DXGI_FORMAT)]>>,
+    /// The generation callback can read this after our preparation list ran.
+    pub _hudless: Option<ID3D12Resource>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
 }
 
-static INTERFACE: std::sync::Mutex<Option<UiPlanes>> = std::sync::Mutex::new(None);
-
-/// The interface drawn over AMD's swap chain's pictures from now on (none:
-/// the pictures as they are).
-pub(crate) fn set_interface(interface: Option<UiPlanes>) {
-    *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface;
-}
+// Each frame ID is local to its context. Delayed callbacks must read that
+// frame's planes, and dropping a retired context must leave the new one's alone.
+static INTERFACE: Mutex<[Option<(usize, UiPlanes)>; OVER_RING]> =
+    Mutex::new([const { None }; OVER_RING]);
 
 /// `ffxCallbackDescFrameGenerationPresent`.
 #[repr(C)]
@@ -448,7 +470,7 @@ fn count_shown() {
 /// generated (`FfxApiPresentCallbackFunc`), to put it into the buffer that
 /// is presented: copied, with the interface drawn over it. Without it the
 /// swap chain copies the picture as it is.
-unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
+unsafe extern "C" fn present_callback(params: *mut PresentParams, context: *mut c_void) -> u32 {
     use windows::Win32::Graphics::Direct3D12::*;
     count_shown();
     let Some(host) = crate::host::host() else { return ffx::ERROR };
@@ -465,9 +487,13 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         return ffx::ERROR;
     };
     let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
-    let interface = INTERFACE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let out_size = [p.output.description.width, p.output.description.height];
-    let interface = interface.filter(|i| !i.planes.is_empty() && i.size == out_size);
+    let owner = context as usize;
+    let slot = p.frame as usize % OVER_RING;
+    let interface = INTERFACE.lock().unwrap_or_else(|e| e.into_inner())[slot]
+        .as_ref()
+        .filter(|(context, ui)| *context == owner && ui.frame == p.frame && ui.size == out_size)
+        .and_then(|(_, ui)| Some((ui.planes.as_ref()?.clone(), ui.size, ui.format)));
     let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| {
         if from != to {
             // SAFETY: an open list the runtime gave and its resources.
@@ -479,7 +505,9 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     // SAFETY: as above.
     unsafe { list.CopyResource(output, current) };
     let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
-    if let (Some(interface), Some(views)) = (interface, views(host)) {
+    if let Some((planes, size, format)) = interface
+        && let Some(views) = views(host)
+    {
         to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
         last = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let slot = views.next.fetch_add(1, Relaxed) % VIEW_RING;
@@ -487,8 +515,8 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         // SAFETY: a slot of our own heap and the runtime's live buffer.
         unsafe { host.device.CreateRenderTargetView(output, None, target) };
         let _ = &views.heap;
-        for (plane, viewed) in &interface.planes {
-            crate::planes::record_to(host, list, target, interface.size, interface.format, plane, *viewed, true);
+        for (plane, viewed) in planes.iter() {
+            crate::planes::record_to(host, list, target, size, format, plane, *viewed, true);
         }
     }
     to(output, last, output_state);
@@ -516,40 +544,13 @@ unsafe impl Sync for Context {}
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let Some(api) = ffx::api() else { return };
-        // Under AMD's swap chain: generation off first, and its presents
-        // waited for, so it calls this context no more.
-        let onto = self.configured_onto.load(Relaxed);
-        set_interface(None);
-        if onto != 0 {
-            let off = Configure {
-                header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
-                swap_chain: onto as *mut c_void,
-                present_callback: std::ptr::null(),
-                present_callback_context: std::ptr::null_mut(),
-                generation_callback: std::ptr::null(),
-                generation_callback_context: std::ptr::null_mut(),
-                enabled: false,
-                allow_async: false,
-                hudless: Resource::NONE,
-                flags: 0,
-                only_generated: false,
-                rect: [0; 4],
-                frame: self.next.load(Relaxed),
-            };
-            // SAFETY: a context the runtime made; the description lives until the call returns.
-            unsafe { (api.configure)(&mut self.handle, &off.header) };
-            let mut swap: ffx::Context = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
-            if !swap.is_null() {
-                let wait = WaitForPresents { header: Header::new(ffx::DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12) };
-                // SAFETY: the swap chain's context, kept for the run.
-                unsafe { (api.dispatch)(&mut swap, &wait.header) };
-            }
+        if !self.pause() {
+            // The runtime may still call this handle.
+            return;
         }
+        let Some(api) = ffx::api() else { return };
         // Every list of ours that named the context has run (as for NGX's
-        // feature, `crate::dlssfg`). The SDK's shutdown configures the
-        // context off first to flush its replacement swap chain's work,
-        // which there is none of here.
+        // feature, `crate::dlssfg`).
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
@@ -593,6 +594,69 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Context {
+    /// Registers a frame's interface, or clears this context's planes.
+    pub(crate) fn set_interface(&self, interface: Option<UiPlanes>) {
+        let owner = self.handle as usize;
+        let mut interfaces = INTERFACE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ui) = interface {
+            let slot = ui.frame as usize % OVER_RING;
+            interfaces[slot] = Some((owner, ui));
+        } else {
+            for entry in &mut *interfaces {
+                if entry.as_ref().is_some_and(|(context, _)| *context == owner) {
+                    *entry = None;
+                }
+            }
+        }
+    }
+
+    /// Disables generation on AMD's swap chain, clears the interface
+    /// planes and waits for its presents. A paused context has nothing to do.
+    pub(crate) fn pause(&self) -> bool {
+        let onto = self.configured_onto.load(Relaxed);
+        if onto == 0 {
+            return true;
+        }
+        let Some(api) = ffx::api() else { return false };
+        let off = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            swap_chain: onto as *mut c_void,
+            present_callback: std::ptr::null(),
+            present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_callback_context: std::ptr::null_mut(),
+            enabled: false,
+            allow_async: false,
+            hudless: Resource::NONE,
+            flags: 0,
+            only_generated: false,
+            rect: [0; 4],
+            frame: self.next.load(Relaxed),
+        };
+        let mut handle = self.handle;
+        // SAFETY: a context the runtime made; the description lives until the call returns.
+        let result = unsafe { (api.configure)(&mut handle, &off.header) };
+        if result != OK {
+            tracing::warn!(result, "FSR frame generation: could not disable generation on AMD's swap chain");
+            return false;
+        }
+        let mut swap: ffx::Context = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
+        if !swap.is_null() {
+            let wait = WaitForPresents {
+                header: Header::new(ffx::DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12),
+            };
+            // SAFETY: the swap chain's context, kept for the run.
+            let result = unsafe { (api.dispatch)(&mut swap, &wait.header) };
+            if result != OK {
+                tracing::warn!(result, "FSR frame generation: AMD's swap chain could not wait for its presents");
+            }
+        }
+        // Disabling generation drains the runtime's use of these resources.
+        self.set_interface(None);
+        self.configured_onto.store(0, Relaxed);
+        true
+    }
+
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
@@ -636,8 +700,13 @@ impl Context {
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
-    /// Err: the call that failed and its code.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// returns the frame ID when AMD's swap chain presents it. Err: the
+    /// call that failed and its code.
+    pub(crate) fn generate(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+    ) -> Result<Option<u64>, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
@@ -645,7 +714,7 @@ impl Context {
         // Under AMD's swap chain it generates and shows the frame itself:
         // the context goes onto it, with the callback that records the
         // generation, and only the configuration and preparation are ours.
-        let onto = proxy();
+        let onto = !f.swap_chain.is_null() && SWAP_CHAIN.load(Relaxed) == f.swap_chain as usize;
         let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
@@ -653,11 +722,11 @@ impl Context {
             // Under AMD's swap chain: the interface drawn over every
             // picture it shows, real or generated.
             present_callback: if onto { present_callback as *const c_void } else { std::ptr::null() },
-            present_callback_context: std::ptr::null_mut(),
+            present_callback_context: if onto { self.handle } else { std::ptr::null_mut() },
             generation_callback: if onto { generation_callback as *const c_void } else { std::ptr::null() },
             generation_callback_context: if onto { self.handle } else { std::ptr::null_mut() },
             enabled: true,
-            allow_async: false,
+            allow_async: onto && async_asked(),
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: own_flags,
             only_generated: false,
@@ -701,7 +770,7 @@ impl Context {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
         if onto {
-            return Ok(());
+            return Ok(Some(frame));
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
@@ -725,6 +794,6 @@ impl Context {
         if result != OK {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
-        Ok(())
+        Ok(None)
     }
 }
