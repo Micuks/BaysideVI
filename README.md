@@ -1,124 +1,115 @@
-# larp (Community Enhanced Fork)
+# BaysideVI v3
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+BaysideVI v3.0.0 is a Windows x64 D3D12 fork focused on AMD RDNA 4. The release runtime is built from `3301566` on top of `iceboerg00/larp-amd` tag `amd-4.6` (`d9a350d`). [Upstream amd-4.6 release](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.6)
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+BaysideVI v1 and v2 are the ReVIctory-based releases. Their snapshots are preserved under tags `v1` and `v2`, and `v2-revictory` is the designated branch for that history.
 
----
+## Quick start
 
-## Documentation Hub
+### Full Windows package
 
-| Guide | What It Covers |
-|---|---|
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
-| **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
-| **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
-| **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+1. Compare the ZIP's SHA-256 hash with `SHA256SUMS.txt` and extract `BaysideVI-v3.0.0-win64.zip` into a new writable folder. It contains the complete runtime and launchers. Game files are supplied separately by the player.
+2. Open `launcher.cmd` to start the amd-4.6 GUI. On **Start**, browse to the folder containing `game_scarlett_master.exe`. The GUI writes `game-dir.txt` beside `launcher.cmd`.
+3. Play from `launcher.cmd` or close it and run one of the presets below. Let the first launch finish compiling pipelines. Later launches reuse the `cache` folder.
 
----
+When upgrading from larp-amd 4.5.1, use the full ZIP and copy your `data` folder into the new installation to carry over saves and game settings. Expect a one-time shader recompile.
 
-## Original Stock Source vs. Enhanced Fork
+| Preset | Settings |
+| --- | --- |
+| `play-4k-rt.cmd` | PortWatch settings on the Series X profile. Renders at 2560×1440 and outputs 3840×2160 with FSR 4 Quality, RT on and frame generation off. Uses your frame-rate setting. |
+| `play-1440p-rt-fg.cmd` | 2560×1440 output, FSR 4 Quality and Series X RT. FSR 3.1.6 generates one frame per game frame through the AMD swap-chain proxy. |
+| `play-2k-native-ultra.cmd` | 2560×1440 render and output, FSR 4 Native AA with 0.3 sharpening, and FSR 3.1.6 frame generation through the AMD proxy. Uses Series X with full textures and the game's existing quality settings. |
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
+The presets use `game-dir.txt` from the GUI and launch `bin\larp.exe` directly, with their overrides applied only to that launch. They share the package's saves and caches and use the F10 frame-rate cap unless `LARP_FRAME_RATE` is set. The GUI defaults to `fg_hudless = on`. Both FSR proxy presets use `LARP_FG_HUDLESS=0` for their launch.
 
-| Version | Branch / Release | Direct Source ZIP |
-|---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) / [`v1c2a608-stock-original`](https://github.com/gamingwithhomie/larp/releases/tag/v1c2a608-stock-original) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+The presets set `LARP_PIPELINE_HOLD=drawn` and `LARP_PRELOAD_THREADS=16`. With a populated drawn-pipeline list, the title waits for the previously used pipelines and builds the rest in the background. A cold cache or short list can still require a full compile.
 
----
+Enable ray tracing in the game for the RT presets. Use a 3840×2160 display mode for PortWatch, with AMD Virtual Super Resolution if needed. Disable driver upscaling and external frame generation for a Lab run.
 
-## 5-Step Quick Start
+### Standalone executable upgrade
 
-> **Important:** Do **not** run `larp.exe` in an empty folder! You need the full Larp runtime folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`), then replace **`Larp\bin\larp.exe`** with the binary from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest).
+1. Close the complete larp-amd 4.6 runtime and back up its `bin\larp.exe`.
+2. Verify the standalone release `larp.exe` against `SHA256SUMS.txt` and copy it over `bin\larp.exe` in that folder.
+3. Start from the larp-amd 4.6 `launcher.cmd` as usual. The drop-in uses the 4.6 runtime DLLs, replacement shaders and launchers. Use the full ZIP for a fresh installation or to get the bundled presets.
 
-1. **Extract base Larp package** and replace `Larp\bin\larp.exe` with the latest Enhanced `larp.exe`.
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
-   ```powershell
-   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-   ```
-   *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+## Build from source
 
----
+Use 64-bit Windows with the MSVC C++ build tools and a Windows SDK. The workspace uses Rust edition 2024 and declares Rust 1.88 as its minimum. The repository pins Rust 1.98.1 and the `x86_64-pc-windows-msvc` target.
 
-## Fast Self-Diagnosis (Most Common Issues)
-
-*(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
-
-| Symptom / Error | Cause & Fix |
-|---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [v5+](https://github.com/gamingwithhomie/larp/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
-
----
-
-## Reporting Bugs (`larp zip-logs`)
-
-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
+Run these commands from the source root in a Windows x64 MSVC Rust environment. `LARP_RELEASE_VERSION` sets the version printed by `larp.exe --version`.
 
 ```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
+$env:LARP_RELEASE_VERSION = 'BaysideVI-v3.0.0'
+cargo build --locked --release -p larp
+cargo test --locked -p larp-gpu --lib
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)**.
+Copy the resulting `target\release\larp.exe` to `bin\larp.exe` in a complete larp-amd 4.6 or BaysideVI v3 runtime folder outside the source checkout.
 
----
+## What changed in BaysideVI v3
 
-## What's Added in This Fork
+The rebase dropped `0b66a7b` (`skip_split_join`) because amd-4.6 includes the change from upstream PR #419 (`9c7e942`). It applies `NonUniformResourceIndex` to descriptors joined after per-lane skips on AMD. Preserving each lane's descriptor addresses the RX 9000 `amdxc64.dll` shader compile crash and wave-uniform mosaic lighting artifacts. BaysideVI makes **zero modifications to `crates/larp-shader/`** relative to amd-4.6. [Upstream PR #419](https://github.com/iceboerg00/larp-amd/pull/419)
 
-Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into `larp.exe`:
+- **`f0b1992`** matches the FSR frame-generation proxy context and generation rectangle to the swap-chain window.
+- **`5b09ba9` (Wave 1)** shards subrender maps, uses a 64-bit bitset for dynamic descriptor heaps, batches descriptor releases, and adds the `used_pipeline` fast path.
+- **`dde9456` (Wave 2)** pools per-submit scratch, caches RTV and DSV binds, snapshots live ray-tracing state, and deduplicates UAV barriers.
+- **`be59d36` (Wave 3)** avoids shared locks on pieces and shadow cache hits, coalesces eligible heap uploads without a separate allocation per write, and raises `HELD_LATELY` to 64.
+- **`3301566`** pauses the FSR FG proxy when presentation goes aside or falls back, and before resize or generator switch. It rotates through a three-slot UI-plane ring and defaults to `allow_async=false`. `LARP_FSR_FG_ASYNC=1` opts in to async proxy dispatch.
 
-- **Phone Call & Voice Audio Fix (`xapu.dll` + `acphal.dll` + XMA2)** — full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate/pitch conversion, unaligned output safety, `ApuHeapGetState`, and XMA2 overlap-buffer carry/resume so in-game phone calls play cleanly.
-- **Custom Output Resolution Fix (`1440p` / `1080p` / `936p` / `720p`)** — prevents the `System Init` Frame 0 (`+0x247AF2D`) assert when setting custom output resolutions in `settings.ini` or `F10`.
+### Inherited from amd-4.6
 
-- **7-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu)** — English, Deutsch, Français, Polski, Türkçe, 简体中文, and 繁體中文 with automatic OS language detection and Unicode/CJK overlay rendering (PR #13).
-- **Standalone CPU DSP Reverb (`chad.dll`)** — real partitioned frequency-domain FFT convolution for room/tunnel/environment acoustic reverb instead of dry silence (PR #1).
-- **Opt-in Stutter-Free Pipeline Wait Budget (`LARP_PIPELINE_WAIT_MS=8`)** — caps per-frame graphics pipeline compilation wait so new shaders while driving don't hitch the render thread (PR #3).
-- **Full Mouse & Keyboard Support (`LARP_CONTROLS=auto|mnk|pad`)** — Raw Input (`WM_INPUT`) mouse look, LMB/RMB triggers, MMB/XButton1/XButton2, scroll-wheel cycling, sensitivity/invert options, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR=RRGGBB|off`), **adaptive triggers** (`LARP_DS_TRIGGERS=1`), and trigger rumble (`LARP_DS_TRIGGER_RUMBLE=1`).
-- **PlayStation & PC Keyboard Button Prompts** (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Auto NVIDIA Shader Heap Fix (`larp nv-profile`)** — sets `0x001ABC0F` (`1024` or `2048` MiB) via NVAPI without NVIDIA Profile Inspector.
-- **AMD `amdxc64` Crash Fixes** — includes both the DXIL `size_view_handle` non-uniform buffer query fix and automatic skip of `cad3ecfdcdcf2a7d` on AMD GPUs (`LARP_LEAVE_OUT` also supported).
-- **MFGUnlocker Support (`LARP_MFG_UNLOCKER=1`)** — unlocks DLSS Frame Gen / Multi-Frame Gen on RTX 30-series GPUs.
-- **Built-in `mods\` DLL/ASI Loader + Z-ROX Controller Hold (`LARP_TRAINER=1`)**.
-- **Display Mode, Refresh Rate & Dark Title Bar** (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`, `LARP_DISPLAY_REFRESH=<Hz>`, `LARP_DARK_TITLE=auto|1|0`).
-- **Live Exposure / Brightness Slider (`LARP_EXPOSURE` + `F10` Menu)** (`-2.0` to `+2.0` EV live).
-- **Native HDR10 Output (`LARP_HDR=1`)** (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
-- **Startup Hardware & Driver Advisor** + **One-Click Log Packager (`larp zip-logs`)** + **DirectStorage & Preload Thread Tuning** (`LARP_DSTORAGE_WORKERS`, `LARP_DSTORAGE_STAGING_MB`, `LARP_PRELOAD_THREADS`).
+- Releases old render targets after a respawn or an upscaler change to prevent the slowdown that persisted through the session.
+- Translates two additional pixel shaders in a safer form on AMD to address device removals seen on RX 9000 and RX 7000. Also fixes black in-game phone photos.
+- Ships the new `launcher.cmd` GUI, enables `fg_hudless` by default in the package, and includes the upstream three-buffer swap chain and FSR presentation pacing.
+- Supports native Hor+ ultrawide output at 2560×1080, 3440×1440, 3840×1600, and 5120×1440. [Upstream amd-4.6 release](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.6)
+- Includes `larpcity/larp` fixes for async cancellation (#1742), object private data and names (#1765), destroyed descriptor heap cache cleanup (#1836), sparse buffer range overflow (#2197), and XMA overlap-buffer safety (#722).
 
----
+## Measured 60 s PresentMon 2.6.0 benchmarks
 
-## Building from Source
+AMD Ryzen 7 9700X, 32 GB DDR5-6000, AMD Radeon RX 9070 XT 16 GB, Windows 11 and an NVMe SSD. Captures used the same indoor safehouse save and covered a static camera or continuous mouse pan. The runtime logs recorded 0 draws dropped for missing pipelines in the compared v3 and larp-amd 4.5 runs.
 
-Requirements: Windows 10/11 x64, Rust (`1.98+` or latest `stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+The BaysideVI captures used the pre-rebase 4.5.1-based Wave 3 build `ab58f8b`, with its async FG default in the FG runs. They were recorded before the amd-4.6 rebase and before `3301566` changed proxy pause handling, UI-plane buffering, and the async default.
 
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
-```
+Release validation for the rebased `larp BaysideVI-v3.0.0` binary used a native Windows x64 build with rustc 1.98.1 and MSVC. All 88 runnable `larp-gpu` unit tests passed (99 total, 11 hardware or debug-layer tests ignored).
 
----
+Average, MBP 1% low and MBD 1% low are in FPS. MBP uses time between presents and MBD uses time between display changes. In the Daily preset, the presentation results include generated frames.
 
-## Credits & License
+### PortWatch 4K RT
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+2560×1440 → 3840×2160, FSR 4 Quality, frame generation off, RT on.
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+| Run | Build | Average FPS | MBP 1% low | MBD 1% low |
+| --- | --- | ---: | ---: | ---: |
+| Static | larp-amd 4.5 | 37.16 | 35.27 | 34.88 |
+| Static | BaysideVI v3 Wave 3 | 37.41 | 35.65 | 34.89 |
+| Continuous mouse pan | larp-amd 4.5 | 37.8 | 28.23 | 31.03 |
+| Continuous mouse pan | BaysideVI v3 Wave 3 | 38.05 | 29.59 | 31.07 |
+
+The ReVIctory-based BaysideVI v2 static 4K RT capture recorded 15.66 average FPS and 9.69 MBP 1% low. The v3 rows use `bv3_final_pw_rt` and `bv3_final_pan_pw_rt`. The larp-amd 4.5 rows use `larp45_pw_rt_clean` and `larp45_realpan_pw_rt`.
+
+### Daily 1440p RT + FG
+
+1706×960 nominal → 2560×1440, FSR 4 Quality, FSR 3.1.6 FG on and RT on. The runtime rounds the render size to its 16-pixel grid, and the capture logs report 1712×960.
+
+| Run | Build | AMD FG proxy | Average FPS | MBP 1% low | MBD 1% low |
+| --- | --- | --- | ---: | ---: | ---: |
+| Static | larp-amd 4.5 | On | 97.99 | 67.36 | 56.86 |
+| Static | BaysideVI v3 Wave 3 | On | 98.62 | 68.36 | 65.53 |
+| Continuous mouse pan | larp-amd 4.5 | Off | 87.46 | 47.9 | 39.91 |
+| Continuous mouse pan | BaysideVI v3 Wave 3 | On | 90.56 | 61.3 | 58.75 |
+
+During continuous pan, Wave 3 with the proxy on recorded **+47.2% MBD 1% low** versus larp-amd 4.5 with the proxy off (58.75 versus 39.91 FPS). Separate proxy-on launch checks reported **8/8 clean launches** for BaysideVI v3 and a **50% black-screen rate** for larp-amd 4.5.
+
+The v3 rows use `bv3_final_daily_rt` and `bv3_final_pan_daily_rt`. The larp-amd 4.5 rows use `larp45_daily_rt` and `larp45_realpan_daily_rt_noproxy`.
+
+## Documentation
+
+- [Setup, quick start and save migration](docs/setup-and-quickstart.md)
+- [Troubleshooting and crashes](docs/troubleshooting-and-crashes.md)
+- [Controls and input](docs/controls-and-input.md)
+- [FAQ](docs/faq.md)
+- [CLI and environment variables](docs/environment-variables.md)
+
+## Credits and license
+
+BaysideVI is licensed under GPL-3.0-or-later. It builds on `iceboerg00/larp-amd` at `amd-4.6`, `gamingwithhomie/larp`, and `Marvisak/VIctory`. [License](LICENSE) · [larp-amd](https://github.com/iceboerg00/larp-amd/tree/amd-4.6) · [larp](https://github.com/gamingwithhomie/larp) · [VIctory](https://github.com/Marvisak/VIctory)

@@ -1,7 +1,34 @@
 # Changelog
 
-Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+## BaysideVI v3.0.0
+
+### Rebase and platform fixes
+
+- Rebased on `iceboerg00/larp-amd` tag `amd-4.6` (`d9a350d`). Dropped `0b66a7b` (`skip_split_join`) because upstream PR #419 (`9c7e942`) uses `NonUniformResourceIndex` for descriptors joined after per-lane skips on AMD. This addresses the RX 9000 `amdxc64.dll` compile crash and wave-uniform mosaic lighting artifacts. BaysideVI makes **zero modifications to `crates/larp-shader/`** over amd-4.6. [Upstream PR #419](https://github.com/iceboerg00/larp-amd/pull/419)
+- Inherited fixes for the slowdown after respawn or upscaler changes, black in-game phone photos, and known RX 9000 and RX 7000 device removals through safer pixel shader translation.
+- Inherited the new `launcher.cmd` GUI, `fg_hudless` on by default, the three-buffer swap chain and native Hor+ ultrawide support. [Upstream amd-4.6 release](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.6)
+- Inherited `larpcity/larp` fixes for async cancellation (#1742), object private data (#1765), descriptor heap cache cleanup (#1836), sparse buffer range overflow (#2197), and XMA overlap-buffer safety (#722).
+
+### BaysideVI changes
+
+- `f0b1992` matches the FSR FG proxy context and generation rectangle to the swap-chain window.
+- `5b09ba9` (Wave 1) shards subrender maps, adds a 64-bit dynamic-heap bitset, batches descriptor releases, and skips repeated pipeline tracking.
+- `dde9456` (Wave 2) pools submit scratch, caches RTV and DSV binds, snapshots live ray-tracing state, and deduplicates UAV barriers.
+- `be59d36` (Wave 3) adds lock-free pieces and shadow cache hits, reduces per-write heap upload allocations, and raises `HELD_LATELY` to 64.
+- `3301566` pauses the proxy on aside, fallback, resize, or generator switch, rotates through a three-slot UI-plane ring, and defaults to `allow_async=false`.
+
+### Package and validation
+
+- Restored portable 4K RT, 1440p RT with FG, and 1440p Native AA with FG presets for the amd-4.6 runtime. The full ZIP carries the presets and GUI. The standalone executable drops into a complete larp-amd 4.6 installation. Expect a one-time shader recompile when upgrading from 4.5.1.
+- The archived 60 s PresentMon 2.6.0 captures used the pre-rebase 4.5.1-based Wave 3 build `ab58f8b`, before the amd-4.6 rebase and FG changes in `3301566`.
+- The native Windows x64 MSVC build at `3301566` used rustc 1.98.1 and reports `larp BaysideVI-v3.0.0`. All 88 runnable `larp-gpu` unit tests passed (99 total, 11 hardware or debug-layer tests ignored).
+- The ReVIctory-based v1 and v2 history is preserved at branch `v2-revictory` and tags `v1` and `v2`.
+
+GPL-3.0-or-later. Upstream credit goes to `iceboerg00/larp-amd` at `amd-4.6`, `gamingwithhomie/larp`, and `Marvisak/VIctory`.
+
+---
+
+Earlier entries are from `iceboerg00/larp-amd`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
@@ -72,7 +99,7 @@ Based on gamingwithhomie/larp up to **v1.0.10**.
   the mouse turns the camera 1:1 instead of emulating the right stick; mouse buttons follow the seat
   (on foot, driving, flying). Click into the window to capture the mouse, **F6** lets it go and takes it
   back, **[** and **]** change the sensitivity. Off by default; when on, the built-in mouse and keyboard
-  is not used. Port by IndianStalker of Darner's code (GPL-3.0).
+  is not used. Ported from Darner (GPL-3.0).
 - **`bindings.ini`** beside `series-x.cmd` is read for the Darner keys without a switch
   (`LARP_MNK_BINDINGS` still wins). The package ships one with Darner's defaults.
 - **Borderless fullscreen** in the F10 menu (on/off, takes effect at once, `LARP_BORDERLESS`).
