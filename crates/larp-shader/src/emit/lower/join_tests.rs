@@ -164,3 +164,13 @@ fn select_only_requests_a_retry_for_a_split_operand() {
     check_select(false, true);
     check_select(true, true);
 }
+
+#[test]
+fn amd_keeps_divergent_descriptor_joins_nonuniform() {
+    let previous = super::TEST_HOST_AMD.replace(Some(true));
+    check_phi(false, true, 32, false);
+    check_phi(true, false, 64, false);
+    check_select(false, false);
+    check_select(true, false);
+    super::TEST_HOST_AMD.set(previous);
+}
