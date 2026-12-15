@@ -223,7 +223,7 @@ static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 // VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
 // reported RX 9070 and 9060 families. Don't infer it for unknown PCI IDs.
 fn rx_9000_device(vendor: u32, device: u32) -> bool {
-    vendor == 0x1002 && matches!(device, 0x7550 | 0x7590)
+    vendor == 0x1002 && matches!(device, 0x7550..=0x755f | 0x7590..=0x759f)
 }
 
 /// Record the selected adapter before preparation or gameplay creates a cache key.
@@ -367,11 +367,11 @@ fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
 
 #[test]
 fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
-    for id in [0x7550, 0x7590] {
+    for id in (0x7550..=0x755f).chain(0x7590..=0x759f) {
         assert!(rx_9000_device(0x1002, id));
         assert!(!rx_9000_device(0x10de, id));
     }
-    for id in [0, 0x73df, 0x73f0, 0x744c, 0x7480, 0x754f, 0x7551, 0x758f, 0x7591, 0x75a0] {
+    for id in [0, 0x73df, 0x73f0, 0x744c, 0x7480, 0x754f, 0x7560, 0x758f, 0x75a0] {
         assert!(!rx_9000_device(0x1002, id));
     }
     let all = shader_passes(None, None, false);
@@ -828,8 +828,8 @@ pub fn no_live_quads() -> bool {
 /// [from larp #3535] `LARP_KILLS_GO_ON`: of the pixel programs [`no_live_quads`] takes, those
 /// translated with every lane going on past the kill, the killed ones until the export
 /// ([`lower::with_kills_going_on`]), instead of with the killed lanes leaving at the kill.
-/// `0`, `all`, `rdna-exclusions` or a list of program hashes ([`read_kills_go_on`]). Unset, it takes every such
-/// program on an AMD card but an RX 6000 one ([`kills_go_on_default`]); on another card it
+/// `0`, `all`, `rdna-exclusions` or a list of program hashes ([`read_kills_go_on`]). Unset, it excludes the five known unsafe
+/// programs on AMD and remains off on RX 6000 ([`kills_go_on_default`]); on another card it
 /// takes none, whatever it says ([`kills_go_on_takes`]). `0` gives the translations from
 /// before this form: the switch to set where the form removes the device.
 ///
@@ -841,8 +841,6 @@ pub fn no_live_quads() -> bool {
 /// does where AMD's Windows driver removed the device (larp #353).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KillsGoOn {
-    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds.
-    ByHost,
     /// Keep the host policy except on five reported AMD driver hangs.
     RdnaExclusions,
     /// `0`, `off`, `none`, `false`, `no`.
@@ -857,8 +855,7 @@ enum KillsGoOn {
 const KILLS_GO_ON_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
 const KILLS_GO_ON_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
 
-// VGLALALA, vodka-rdna #63 (v1.3.3, retained in v1.4.0). Keep this
-// diagnostic opt-in until the driver and foliage comparisons are complete.
+// VGLALALA, vodka-rdna #63 (v1.3.3, retained in v1.4.0).
 const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
@@ -872,10 +869,7 @@ const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
 fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     let v = value.map(str::trim).unwrap_or_default();
     let word = v.to_ascii_lowercase();
-    if word.is_empty() {
-        return (KillsGoOn::ByHost, Vec::new());
-    }
-    if word == "rdna-exclusions" {
+    if matches!(word.as_str(), "" | "default" | "rdna-exclusions") {
         return (KillsGoOn::RdnaExclusions, Vec::new());
     }
     if KILLS_GO_ON_NONE.contains(&word.as_str()) {
@@ -903,7 +897,7 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
         KillsGoOn::All
     } else if named.is_empty() || !unread.is_empty() {
         // An entry that is no hash: as not set, so the host keeps its default.
-        KillsGoOn::ByHost
+        KillsGoOn::RdnaExclusions
     } else {
         named.sort_unstable();
         named.dedup();
@@ -917,7 +911,6 @@ impl KillsGoOn {
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default,
             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
@@ -928,7 +921,6 @@ impl KillsGoOn {
     /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            KillsGoOn::ByHost => default.then(|| "all".to_owned()),
             KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
@@ -987,7 +979,7 @@ pub fn kills_go_on_unread() -> &'static [String] {
 }
 
 /// `LARP_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and the
-/// log: `all` (an AMD card's default included), a list of hashes, or nothing where it changes
+/// log: `all`, `rdna-exclusions`, a list of hashes, or nothing where it changes
 /// no translation ([`kills_go_on_key_of`]), so the keys of the hosts and runs it changes
 /// nothing for stay as they were.
 pub fn kills_go_on_key() -> Option<String> {
@@ -2093,7 +2085,7 @@ mod kills_go_on_tests {
         assert!(unread.is_empty());
         assert_eq!(policy, KillsGoOn::RdnaExclusions);
         for hash in super::RDNA_DISCARD_PROGRAMS {
-            assert!(kills_go_on_takes(&KillsGoOn::ByHost, true, true, hash));
+            assert!(!kills_go_on_takes(&read_kills_go_on(None).0, true, true, hash));
             assert!(!kills_go_on_takes(&policy, true, true, hash));
             assert!(kills_go_on_takes(&KillsGoOn::All, true, true, hash));
             assert!(kills_go_on_takes(&KillsGoOn::Named(vec![hash]), true, true, hash));
@@ -2108,17 +2100,16 @@ mod kills_go_on_tests {
         assert_eq!(kills_go_on_key_of(true, &policy, true, false), None);
     }
 
-    /// `LARP_KILLS_GO_ON` unset takes every program on an AMD host (but an RX 6000 one), and
-    /// the cache keys `all` there. `0` and its other words take none and are in no key, so a
-    /// run with them is translated as before the form. A list takes the programs it names.
+    /// The default excludes the five unsafe programs. Explicit lists can opt back in.
     #[test]
     fn kills_go_on_is_an_amd_hosts_default_and_zero_turns_it_off() {
-        for unset in [None, Some(""), Some("  ")] {
+        for unset in [None, Some(""), Some("  "), Some("default")] {
             let (asked, unread) = read_kills_go_on(unset);
-            assert_eq!(asked, KillsGoOn::ByHost, "{unset:?}");
+            assert_eq!(asked, KillsGoOn::RdnaExclusions, "{unset:?}");
             assert!(unread.is_empty(), "{unset:?}");
-            assert!(kills_go_on_takes(&asked, true, true, A) && kills_go_on_takes(&asked, true, true, B), "{unset:?}");
-            assert_eq!(asked.key(true).as_deref(), Some("all"), "{unset:?}");
+            assert!(!kills_go_on_takes(&asked, true, true, A), "{unset:?}");
+            assert!(kills_go_on_takes(&asked, true, true, A + 1), "{unset:?}");
+            assert_eq!(asked.key(true).as_deref(), Some("rdna-exclusions"), "{unset:?}");
         }
         for off in ["0", "off", " NONE ", "false", "no"] {
             let (asked, unread) = read_kills_go_on(Some(off));
@@ -2153,7 +2144,7 @@ mod kills_go_on_tests {
         for value in [None, Some("all"), Some("0"), Some("c10e7d95d8266d2a"), Some("of")] {
             assert_eq!(key(false, value, true), None, "{value:?}");
         }
-        assert_eq!(key(true, None, true).as_deref(), Some("all"));
+        assert_eq!(key(true, None, true).as_deref(), Some("rdna-exclusions"));
         assert_eq!(key(true, Some("all"), true).as_deref(), Some("all"));
         assert_eq!(key(true, Some("0"), true), None);
         let list = key(true, Some("c10e7d95d8266d2a,0x43FC2AF1F70920F1"), true);
@@ -2195,7 +2186,7 @@ mod kills_go_on_tests {
     fn kills_go_on_takes_programs_on_an_amd_host_only() {
         for value in [None, Some("all"), Some("1"), Some("c10e7d95d8266d2a"), Some("all,c10e7d95d8266d2a")] {
             let (asked, _) = read_kills_go_on(value);
-            assert!(kills_go_on_takes(&asked, true, true, A), "{value:?}");
+            assert_eq!(kills_go_on_takes(&asked, true, true, A), value.is_some(), "{value:?}");
             for default in [false, true] {
                 assert!(
                     !kills_go_on_takes(&asked, false, default, A) && !kills_go_on_takes(&asked, false, default, B),
@@ -2212,9 +2203,9 @@ mod kills_go_on_tests {
     fn kills_go_on_names_the_entries_it_did_not_read() {
         for (value, entry) in [("of", "of"), ("c10e7d95d8266d2a, XYZ", "XYZ"), ("c10e7d95", "c10e7d95")] {
             let (asked, unread) = read_kills_go_on(Some(value));
-            assert_eq!(asked, KillsGoOn::ByHost, "{value:?}");
+            assert_eq!(asked, KillsGoOn::RdnaExclusions, "{value:?}");
             assert_eq!(unread, [entry], "{value:?}");
-            assert!(kills_go_on_takes(&asked, true, true, A) && !kills_go_on_takes(&asked, false, true, A), "{value:?}");
+            assert!(!kills_go_on_takes(&asked, true, true, A) && !kills_go_on_takes(&asked, false, true, A), "{value:?}");
         }
         let (asked, unread) = read_kills_go_on(Some("all,Junk"));
         assert_eq!(asked, KillsGoOn::All);
