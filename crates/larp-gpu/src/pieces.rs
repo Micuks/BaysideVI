@@ -110,9 +110,10 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -152,7 +153,7 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    *write_shadows(&SHADOWS, &SHADOWS_GEN) = vec![None; slots as usize];
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -308,6 +309,96 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(0);
+
+struct LocalShadows<T> {
+    generation: u64,
+    slots: Vec<Option<Weak<T>>>,
+}
+
+thread_local! {
+    // A sleeping recorder must not keep any retired GPU buffer alive.
+    static LOCAL_SHADOWS: RefCell<LocalShadows<Shadow>> = const { RefCell::new(LocalShadows::new()) };
+}
+
+// Invalidate under the exclusive lock, before exposing mutable slots. A reader
+// seeing the new generation must take the read lock before it can cache it.
+fn write_shadows<'a, T>(
+    table: &'a RwLock<Vec<Option<Arc<T>>>>,
+    generation: &AtomicU64,
+) -> std::sync::RwLockWriteGuard<'a, Vec<Option<Arc<T>>>> {
+    let slots = table.write().unwrap_or_else(|e| e.into_inner());
+    generation.fetch_add(1, Ordering::Release);
+    slots
+}
+
+impl<T> LocalShadows<T> {
+    const fn new() -> Self {
+        Self { generation: u64::MAX, slots: Vec::new() }
+    }
+
+    fn lookup(
+        &mut self,
+        table: &RwLock<Vec<Option<Arc<T>>>>,
+        generation: &AtomicU64,
+        slot: usize,
+    ) -> Option<Arc<T>> {
+        if self.generation == generation.load(Ordering::Acquire) {
+            let cached = self.slots.get(slot)?.as_ref()?;
+            if let Some(copy) = cached.upgrade() {
+                return Some(copy);
+            }
+            // The writer retired this allocation between the load and upgrade.
+            // Resolve the replacement under the lock instead of returning a miss.
+        }
+        let slots = table.read().unwrap_or_else(|e| e.into_inner());
+        self.slots.clear();
+        self.slots.extend(slots.iter().map(|s| s.as_ref().map(Arc::downgrade)));
+        self.generation = generation.load(Relaxed);
+        slots.get(slot)?.clone()
+    }
+}
+
+#[test]
+fn local_shadow_hits_and_invalidates_across_writers() {
+    let original = Arc::new(1);
+    let table = RwLock::new(vec![Some(original.clone()), None]);
+    let generation = AtomicU64::new(0);
+    let mut local = LocalShadows::new();
+    let mut get = |slot| local.lookup(&table, &generation, slot);
+    assert!(Arc::ptr_eq(&get(0).unwrap(), &original));
+    assert!(get(1).is_none());
+    // A hit must work even while the table is unavailable for reading.
+    let lock = table.write().unwrap();
+    assert!(Arc::ptr_eq(&get(0).unwrap(), &original));
+    drop(lock);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut slots = write_shadows(&table, &generation);
+            slots[0] = Some(Arc::new(2));
+            slots[1] = Some(original.clone());
+        });
+    });
+    assert_eq!(*get(0).unwrap(), 2);
+    assert!(Arc::ptr_eq(&get(1).unwrap(), &original));
+    write_shadows(&table, &generation)[1] = None;
+    assert!(get(1).is_none()); // The original still has an owner.
+}
+
+#[test]
+fn local_shadow_does_not_pin_retired_slots() {
+    let table = RwLock::new(vec![Some(Arc::new(1))]);
+    let generation = AtomicU64::new(0);
+    let mut local = LocalShadows::new();
+    let mut get = || local.lookup(&table, &generation, 0);
+    let retired = Arc::downgrade(&get().unwrap());
+    write_shadows(&table, &generation).clear();
+    assert!(retired.upgrade().is_none());
+    assert!(get().is_none());
+    *write_shadows(&table, &generation) = vec![Some(Arc::new(3))];
+    assert_eq!(*get().unwrap(), 3);
+}
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -349,7 +440,7 @@ impl State {
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                        let mut shadows = write_shadows(&SHADOWS, &SHADOWS_GEN);
                         for s in slot..slot + b.slots {
                             self.taken[s as usize] = false;
                             if let Some(e) = shadows.get_mut(s as usize) {
@@ -426,7 +517,7 @@ impl State {
         });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
-            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            let mut shadows = write_shadows(&SHADOWS, &SHADOWS_GEN);
             for s in slot..slot + slots {
                 self.taken[s as usize] = true;
                 if let Some(e) = shadows.get_mut(s as usize) {
@@ -901,7 +992,8 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let slot = slot_of(address) as usize;
+    let shadow = LOCAL_SHADOWS.with_borrow_mut(|local| local.lookup(&SHADOWS, &SHADOWS_GEN, slot));
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);

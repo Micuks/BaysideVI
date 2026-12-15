@@ -2471,13 +2471,22 @@ fn check_barrier_support(query: windows::core::Result<bool>) -> Result<(), Devic
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 32;
+const HELD_LATELY: usize = 64;
 /// Places of a list's `used_lately` texture-use fast cache.
 const USED_LATELY: usize = 8;
 
 #[inline(always)]
 fn held_lately_slot(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - HELD_LATELY.ilog2())) as usize
+}
+
+#[test]
+fn held_lately_reaches_every_slot() {
+    let mut reached = [false; HELD_LATELY];
+    for copy in 1..=4096 {
+        reached[held_lately_slot(copy * 64)] = true;
+    }
+    assert!(reached.into_iter().all(|hit| hit));
 }
 
 #[inline(always)]
@@ -8021,7 +8030,7 @@ impl Host {
                 list7,
                 compute: is_compute,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 used_lately_copy: Default::default(),
                 used_lately_wanted: Default::default(),
                 scratch: Mutex::default(),
