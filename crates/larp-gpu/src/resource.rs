@@ -2112,6 +2112,15 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// Compare only against a weak allocation identity. Avoid cloning the texture
+/// and twin on a redundant bind. A missing copy must take the normal creation path.
+pub(crate) fn host_copy_identity(this: This) -> Option<*const HostTexture> {
+    if this.is_null() {
+        return None;
+    }
+    resource(this).host.made.get().map(|(copy, _)| std::sync::Arc::as_ptr(copy))
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {

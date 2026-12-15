@@ -9,6 +9,7 @@
 //! title sets it.
 
 use std::collections::hash_map::Entry as HashEntry;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -590,6 +591,7 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    bound_targets: BoundTargets<crate::resource::HostTexture>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -3662,6 +3664,57 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+// The descriptor half of this key lives in State::{target_views, depth_view}.
+// Invalidate before changing either. The weak half pins allocation identity
+// without retaining a texture after the list and title release it.
+struct BoundTarget<T>(Option<Weak<T>>);
+
+impl<T> BoundTarget<T> {
+    fn matches(&self, current: Option<*const T>) -> bool {
+        match (&self.0, current) {
+            (Some(old), Some(now)) => std::ptr::eq(old.as_ptr(), now),
+            (None, None) => true, // Only a typed null RTV can be cached this way.
+            _ => false,
+        }
+    }
+}
+
+struct BoundTargets<T> {
+    list: Option<u64>,
+    rtvs: Vec<BoundTarget<T>>,
+    dsv: Option<BoundTarget<T>>,
+}
+
+impl<T> Default for BoundTargets<T> {
+    fn default() -> Self {
+        Self { list: None, rtvs: Vec::new(), dsv: None }
+    }
+}
+
+impl<T> BoundTargets<T> {
+    fn invalidate(&mut self) {
+        self.list = None;
+        self.rtvs.clear();
+        self.dsv = None;
+    }
+
+    fn matches(
+        &self,
+        list: u64,
+        colors: impl ExactSizeIterator<Item = Option<*const T>>,
+        depth: Option<*const T>,
+    ) -> bool {
+        self.list == Some(list)
+            && self.rtvs.len() == colors.len()
+            && self.rtvs.iter().zip(colors).all(|(old, now)| old.matches(now))
+            && match (&self.dsv, depth) {
+                (Some(old), Some(now)) => old.matches(Some(now)),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 // A missing record compacts target_views. A later, shorter binding can
 // match all surviving views but must still publish the complete set to RR.
 fn same_target_views<T: PartialEq>(
@@ -3767,6 +3820,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            bound_targets,
             viewports,
             scissors,
             blend,
@@ -3857,6 +3911,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        bound_targets.invalidate();
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -4300,12 +4355,21 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        // A depth-plane pass can intervene before bind() consumes its flag.
+        if list.pass_state_left() {
+            self.mark_replay_needed(true);
+        }
         let next_depth = crate::descriptor::dsv_record(depth);
         let same = self.targets_set
             && next_depth == self.depth_view
-            && self.targets.len() == self.target_views.len()
-            && (self.depth_view.is_none() || self.depth != 0)
-            && same_target_views(self.target_handles.len(), &self.target_views, handles, crate::descriptor::rtv_record);
+            && !self.pending_replay
+            && (depth == 0 || next_depth.is_some())
+            && same_target_views(self.target_handles.len(), &self.target_views, handles, crate::descriptor::rtv_record)
+            && self.bound_targets.matches(
+                list.id(),
+                self.target_views.iter().map(|r| crate::resource::host_copy_identity(r.resource)),
+                next_depth.and_then(|r| crate::resource::host_copy_identity(r.resource)),
+            );
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -4313,6 +4377,7 @@ impl State {
         if same {
             return;
         }
+        self.bound_targets.invalidate();
         self.target_views.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
@@ -4344,12 +4409,14 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        let bound = &mut self.bound_targets;
+        bound.invalidate();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
         let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
         for record in &self.target_views {
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let Some(copy) = crate::resource::host_copy(record.resource) else {
                 if collect_rr {
                     gb_slots.push((0, 0));
                 }
@@ -4363,10 +4430,15 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
+                    if record.resource.is_null() {
+                        bound.rtvs.push(BoundTarget(None));
+                    }
                     rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
                 }
                 continue;
             };
+            bound.rtvs.push(BoundTarget(Some(Arc::downgrade(&copy))));
+            let texture = &copy.texture;
             let desc = record.desc();
             if collect_rr {
                 let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
@@ -4381,7 +4453,9 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let copy = crate::resource::host_copy(record.resource)?;
+            bound.dsv = Some(BoundTarget(Some(Arc::downgrade(&copy))));
+            let texture = &copy.texture;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
@@ -4406,6 +4480,13 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        // Never memoize incomplete bindings or an explicit unbind.
+        if bound.rtvs.len() == self.target_handles.len()
+            && (self.depth_handle == 0 || dsv.is_some())
+            && (!rtvs.is_empty() || dsv.is_some())
+        {
+            bound.list = Some(list.id());
+        }
         self.scratch.rtvs = rtvs;
     }
 
@@ -4519,6 +4600,7 @@ impl State {
     /// Marks host pipeline/roots/heaps/inputs invalid and defers graphics
     /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
+        self.bound_targets.invalidate();
         self.rect_indirect_cache = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -4543,6 +4625,7 @@ impl State {
         if self.targets_set {
             self.targets_viewed(list);
         } else if self.dirty_targets {
+            self.bound_targets.invalidate();
             // The title set none: clear any foreign/plane-pass depth target.
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
@@ -11540,6 +11623,30 @@ mod tests {
     }
 
     #[test]
+    fn bound_targets_require_the_same_recording_and_live_textures() {
+        let color = Arc::new(1);
+        let depth = Arc::new(2);
+        let mut bound = BoundTargets {
+            list: Some(7),
+            rtvs: vec![BoundTarget(Some(Arc::downgrade(&color))), BoundTarget(None)],
+            dsv: Some(BoundTarget(Some(Arc::downgrade(&depth)))),
+        };
+        let colors = || [Some(Arc::as_ptr(&color)), None].into_iter();
+        let depth_id = Some(Arc::as_ptr(&depth));
+        let replacement = Arc::new(1);
+        let replaced = Some(Arc::as_ptr(&replacement));
+        assert!(bound.matches(7, colors(), depth_id));
+        assert!(!bound.matches(8, colors(), depth_id));
+        assert!(!bound.matches(7, colors(), None));
+        assert!(!bound.matches(7, colors(), replaced));
+        assert!(!bound.matches(7, [replaced, None].into_iter(), depth_id));
+        assert!(!bound.matches(7, [None, None].into_iter(), depth_id));
+        assert!(!bound.matches(7, [Some(Arc::as_ptr(&color))].into_iter(), depth_id));
+        bound.invalidate();
+        assert!(!bound.matches(7, colors(), depth_id));
+    }
+
+    #[test]
     fn complete_binding_after_a_missing_target_must_refresh_the_gbuffer() {
         let resolve = |handle: u64| (handle != 0).then_some(handle);
         let incomplete = [1, 2, 0, 3, 4, 5, 6];
@@ -11956,7 +12063,9 @@ mod tests {
         s.host_roots = [0x11, 0x22];
         s.host_heaps = [0x33, 0x44];
 
+        s.bound_targets.list = Some(1);
         s.mark_replay_needed(true);
+        assert_eq!(s.bound_targets.list, None);
         assert!(s.pending_replay);
         assert!(s.dirty_targets);
         assert_eq!(s.host_pipeline, 0);
@@ -11965,7 +12074,9 @@ mod tests {
         assert_eq!(s.host_topology, None);
         assert!(s.topology_set);
 
+        s.bound_targets.list = Some(2);
         s.clear();
+        assert_eq!(s.bound_targets.list, None);
         assert!(s.pending_replay);
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
