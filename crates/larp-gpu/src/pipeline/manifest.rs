@@ -696,6 +696,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(&float_bits.to_le_bytes());
     crate::shader_cache::hash_amd_settings(&mut hash);
+    // The default exclusion depends on the selected adapter even with identical env.
+    for excluded in super::make::amd_leave_out() {
+        hash.update(b"amd_leave_out=");
+        hash.update(excluded.as_bytes());
+    }
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
@@ -910,7 +915,7 @@ mod tests {
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
-            "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+            "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "LARP_AMD_LEAVE_OUT", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }

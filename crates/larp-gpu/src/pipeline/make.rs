@@ -503,7 +503,7 @@ impl Pending {
         }
         let host = || match &self.base {
             _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
-                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
+                tracing::info!(pipeline = %self.key, "skipping pipeline under AMD exclusion policy");
                 None
             }
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -2894,8 +2894,48 @@ impl GlassPolicy {
     }
 }
 
+// RX 9000 device removal at mesh dispatch (larp-amd).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+
+/// The programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card: unset or
+/// `default`, [`AMD_MESH_RX9000`] on an RX 9000 card and none on others; `off`
+/// (or `0`, `none`), none; else a list of `default`, `on` (or `1`: that
+/// program on any AMD card, an RX 7000 too) and 16-digit hashes, as
+/// `default,4cc64e0e379e2541`. A list without `default` replaces it.
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let add = match token.as_str() {
+            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" => continue,
+            "on" | "1" => AMD_MESH_RX9000.to_owned(),
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            _ => continue,
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    list
+}
+
+pub(crate) fn amd_leave_out() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    if !larp_shader::emit::host_is_amd() {
+        return &[];
+    }
+    LIST.get_or_init(|| {
+        amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), larp_shader::emit::host_is_rx_9000())
+    })
+}
+
 pub(crate) fn left_out_on_amd(hash: &str) -> bool {
     GLASS.skip(hash, larp_shader::emit::host_is_amd(), || std::env::var("LARP_AMD_GLASS_PREPASS"))
+        || amd_leave_out().iter().any(|h| hash.eq_ignore_ascii_case(h))
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently
@@ -3524,6 +3564,17 @@ mod tests {
         assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
         assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
         assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
+    }
+
+    #[test]
+    fn mesh_exclusion_is_device_specific_and_overridable() {
+        assert_eq!(amd_leave_out_list(None, true), [AMD_MESH_RX9000]);
+        assert!(amd_leave_out_list(None, false).is_empty());
+        assert!(amd_leave_out_list(Some(" OFF "), true).is_empty());
+        assert_eq!(amd_leave_out_list(Some("on"), false), [AMD_MESH_RX9000]);
+        let other = "4cc64e0e379e2541";
+        assert_eq!(amd_leave_out_list(Some("4CC64E0E379E2541"), true), [other]);
+        assert_eq!(amd_leave_out_list(Some("default,on,4cc64e0e379e2541"), true), [AMD_MESH_RX9000, other]);
     }
 
     #[test]

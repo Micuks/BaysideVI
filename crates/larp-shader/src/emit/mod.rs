@@ -226,6 +226,11 @@ fn rx_9000_device(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(device, 0x7550..=0x755f | 0x7590..=0x759f)
 }
 
+/// Whether the selected adapter belongs to the Navi 48 or Navi 44 families.
+pub fn host_is_rx_9000() -> bool {
+    RX_9000.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Record the selected adapter before preparation or gameplay creates a cache key.
 pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
     let selected = rx_9000_device(vendor, device);
@@ -272,7 +277,7 @@ pub fn shader_opt() -> u32 {
     });
     if !host_is_amd() {
         passes.other
-    } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
+    } else if host_is_rx_9000() {
         passes.rx_9000
     } else {
         passes.radeon

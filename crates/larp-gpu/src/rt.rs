@@ -2128,6 +2128,35 @@ pub(crate) fn released(at: usize, len: usize) {
     }
 }
 
+// Optional workaround for hangs during world entry even with built structures.
+// Start once, at the first ready query. Never delay builders or re-arm after idle gaps.
+fn held() -> bool {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    static START: OnceLock<u64> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        if !larp_shader::emit::host_is_amd() {
+            return 0;
+        }
+        std::env::var("LARP_RT_HOLD_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    frames != 0 && initial_hold(&START, crate::frame::current(), frames)
+}
+
+fn initial_hold(start: &OnceLock<u64>, now: u64, frames: u64) -> bool {
+    now.saturating_sub(*start.get_or_init(|| now)) < frames
+}
+
+#[test]
+fn initial_hold_is_shared_and_does_not_restart() {
+    let start = OnceLock::new();
+    assert!(initial_hold(&start, 100, 2));
+    assert!(initial_hold(&start, 100, 2));
+    assert!(initial_hold(&start, 101, 2));
+    assert!(!initial_hold(&start, 102, 2));
+    assert!(!initial_hold(&start, 500, 2));
+    assert!(!initial_hold(&OnceLock::new(), 0, 0));
+}
+
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the mapped host structure, or our empty one unless an
 /// unbuilt dispatch is skipped ([`drop_unbuilt`]). The structure is kept alive with
@@ -2158,6 +2187,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    if held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title {
@@ -2870,7 +2903,7 @@ fn remove_stale(stale: &[(u64, u64)]) {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || held() {
         count(hash, P_DROPPED);
         return false;
     }
